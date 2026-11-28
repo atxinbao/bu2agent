@@ -19,6 +19,7 @@ pub mod loop_engine;
 pub mod loop_fault;
 pub mod loop_store;
 pub mod deepseek;
+pub mod sse;
 pub mod deepseek_loop;
 pub mod server;
 pub mod routes_common;
