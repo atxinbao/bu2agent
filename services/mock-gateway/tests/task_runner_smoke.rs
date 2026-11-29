@@ -31,12 +31,25 @@ async fn start_fake_model(text: &str, delay: Duration) -> (std::net::SocketAddr,
         &json!({"choices": [{"message": {"content": text}, "finish_reason": "stop"}]}),
     )
     .unwrap();
+    // ST-3: the draft call streams now. A fake that only speaks
+    // JSON would fail it, so the SSE reply is built up front
+    // next to the JSON one (one content chunk + stop + [DONE]).
+    let sse_body = format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        serde_json::to_string(
+            &json!({"choices": [{"delta": {"content": text}, "finish_reason": null}]})
+        )
+        .unwrap(),
+        serde_json::to_string(&json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}))
+            .unwrap(),
+    );
     let handle = tokio::spawn(async move {
         loop {
             let Ok((mut socket, _)) = listener.accept().await else {
                 continue;
             };
             let body = body.clone();
+            let sse_body = sse_body.clone();
             tokio::spawn(async move {
                 // Read the full request: headers, then Content-Length body.
                 let mut buf = Vec::new();
@@ -72,10 +85,18 @@ async fn start_fake_model(text: &str, delay: Duration) -> (std::net::SocketAddr,
                     buf.extend_from_slice(&chunk[..n]);
                 }
                 tokio::time::sleep(delay).await;
+                // Negotiate on the request: stream:true gets SSE,
+                // anything else gets the JSON reply as before.
+                let streaming = buf.windows(13).any(|w| w == b"\"stream\":true");
+                let (content_type, reply) = if streaming {
+                    ("text/event-stream", sse_body.as_str())
+                } else {
+                    ("application/json", body.as_str())
+                };
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    reply.len(),
+                    reply
                 );
                 let _ = socket.write_all(response.as_bytes()).await;
             });

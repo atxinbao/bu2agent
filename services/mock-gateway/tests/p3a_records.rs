@@ -424,6 +424,18 @@ async fn tasks_execute_accepts_and_validates_worktree_id() {
             &json!({"choices": [{"message": {"content": text}, "finish_reason": "stop"}]}),
         )
         .unwrap();
+        // ST-3: the draft call streams now. A fake that only speaks
+        // JSON would fail it, so the SSE reply is built up front
+        // next to the JSON one (one content chunk + stop + [DONE]).
+        let sse_body = format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            serde_json::to_string(
+                &json!({"choices": [{"delta": {"content": text}, "finish_reason": null}]})
+            )
+            .unwrap(),
+            serde_json::to_string(&json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}))
+                .unwrap(),
+        );
         let handle = tokio::spawn(async move {
             loop {
                 let Ok((mut socket, _)) = listener.accept().await else {
@@ -431,7 +443,9 @@ async fn tasks_execute_accepts_and_validates_worktree_id() {
                 };
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 4096];
-                loop {
+                let mut content_length = 0usize;
+                let mut header_end = None;
+                while header_end.is_none() {
                     let Ok(n) = socket.read(&mut chunk).await else {
                         return;
                     };
@@ -439,14 +453,38 @@ async fn tasks_execute_accepts_and_validates_worktree_id() {
                         return;
                     }
                     buf.extend_from_slice(&chunk[..n]);
-                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                        break;
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let head = String::from_utf8_lossy(&buf[..pos]).into_owned();
+                        for line in head.lines() {
+                            if let Some(v) = line.strip_prefix("Content-Length:") {
+                                content_length = v.trim().parse().unwrap_or(0);
+                            }
+                        }
                     }
                 }
+                let header_end = header_end.unwrap();
+                while buf.len() < header_end + content_length {
+                    let Ok(n) = socket.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                // Negotiate on the request: stream:true gets SSE,
+                // anything else gets the JSON reply as before.
+                let streaming = buf.windows(13).any(|w| w == b"\"stream\":true");
+                let (content_type, reply) = if streaming {
+                    ("text/event-stream", sse_body.as_str())
+                } else {
+                    ("application/json", body.as_str())
+                };
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    reply.len(),
+                    reply
                 );
                 let _ = socket.write_all(response.as_bytes()).await;
             }
@@ -629,6 +667,18 @@ async fn loop_start_freezes_binding_into_snapshot() {
             &json!({"choices": [{"message": {"content": text}, "finish_reason": "stop"}]}),
         )
         .unwrap();
+        // ST-3: the draft call streams now. A fake that only speaks
+        // JSON would fail it, so the SSE reply is built up front
+        // next to the JSON one (one content chunk + stop + [DONE]).
+        let sse_body = format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            serde_json::to_string(
+                &json!({"choices": [{"delta": {"content": text}, "finish_reason": null}]})
+            )
+            .unwrap(),
+            serde_json::to_string(&json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}))
+                .unwrap(),
+        );
         let handle = tokio::spawn(async move {
             loop {
                 let Ok((mut socket, _)) = listener.accept().await else {
@@ -636,7 +686,9 @@ async fn loop_start_freezes_binding_into_snapshot() {
                 };
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 4096];
-                loop {
+                let mut content_length = 0usize;
+                let mut header_end = None;
+                while header_end.is_none() {
                     let Ok(n) = socket.read(&mut chunk).await else {
                         return;
                     };
@@ -644,14 +696,38 @@ async fn loop_start_freezes_binding_into_snapshot() {
                         return;
                     }
                     buf.extend_from_slice(&chunk[..n]);
-                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                        break;
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let head = String::from_utf8_lossy(&buf[..pos]).into_owned();
+                        for line in head.lines() {
+                            if let Some(v) = line.strip_prefix("Content-Length:") {
+                                content_length = v.trim().parse().unwrap_or(0);
+                            }
+                        }
                     }
                 }
+                let header_end = header_end.unwrap();
+                while buf.len() < header_end + content_length {
+                    let Ok(n) = socket.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                // Negotiate on the request: stream:true gets SSE,
+                // anything else gets the JSON reply as before.
+                let streaming = buf.windows(13).any(|w| w == b"\"stream\":true");
+                let (content_type, reply) = if streaming {
+                    ("text/event-stream", sse_body.as_str())
+                } else {
+                    ("application/json", body.as_str())
+                };
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    reply.len(),
+                    reply
                 );
                 let _ = socket.write_all(response.as_bytes()).await;
             }

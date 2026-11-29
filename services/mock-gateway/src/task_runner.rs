@@ -23,13 +23,19 @@
 //! approval is created. A cancel that lands after the final
 //! draft_ready check cannot interleave, because that check and
 //! the transition share one lock acquisition.
+//!
+//! ST-3: the draft call is the one exception — its stream is
+//! aborted on cancel (the accumulated text is discarded before
+//! any persist), because a stream can stall between chunks for
+//! far longer than a single non-streaming call.
 
 use std::path::PathBuf;
 
 use agent_desktop::approval::ApprovalStatus;
 use serde::Deserialize;
 
-use crate::deepseek::DeepseekOutcome;
+use crate::deepseek::{DeepseekOutcome, StreamStartError};
+use crate::sse::StreamEvent;
 use crate::loop_engine::{LoopError, LoopStatus};
 use crate::evidence::OwnedEvidence;
 use crate::model_store::resolve_role_models;
@@ -1137,20 +1143,67 @@ async fn generate_body(state: AppState, record: TaskFileRecord) {
         .and_then(|execution_id| {
             crate::server::frozen_network_rules_for_execution(&state, &execution_id)
         });
-    let draft = match state.deepseek.reply_with_rules(frozen_rules, &prompt).await {
-        DeepseekOutcome::Disabled => {
+    // ST-3: the draft call streams (ST-1 layer) and accumulates
+    // in memory only. The four failure arms keep today's exact
+    // messages; nothing is persisted until a non-empty Finished.
+    let draft = match state
+        .deepseek
+        .reply_stream_with_rules(frozen_rules, &[], &prompt)
+        .await
+    {
+        Err(StreamStartError::Disabled) => {
             fail(&state, &task_id, "模型未配置");
             return;
         }
-        DeepseekOutcome::Denied(pattern) => {
+        Err(StreamStartError::Denied(pattern)) => {
             fail(&state, &task_id, &format!("网络规则拒绝模型调用：{pattern}"));
             return;
         }
-        DeepseekOutcome::Failed(_) => {
-            fail(&state, &task_id, "模型调用失败");
-            return;
-        }
-        DeepseekOutcome::Replied(text) => {
+        Ok(mut handle) => {
+            let mut text = String::new();
+            let mut chunks: usize = 0;
+            let mut failed = false;
+            loop {
+                // Cancel checkpoint per event (ST2-J1 pattern:
+                // a 100 ms tick, so a cancel lands even when
+                // the stream stalls between chunks). A
+                // cancelled run aborts the provider request
+                // and discards the accumulated text.
+                {
+                    let tasks = state.tasks.lock().expect("task lock");
+                    if tasks.get(&task_id).map(|r| r.status.as_str()) != Some("running") {
+                        handle.abort();
+                        return;
+                    }
+                }
+                tokio::select! {
+                    event = handle.events().recv() => match event {
+                        Some(StreamEvent::TextDelta(chunk)) => {
+                            chunks += 1;
+                            text.push_str(&chunk);
+                            eprintln!(
+                                "task draft stream: task={task_id} chunk={chunks} bytes={}",
+                                text.len()
+                            );
+                        }
+                        Some(StreamEvent::ReasoningDelta(_)) => {}
+                        Some(StreamEvent::Finished { .. }) => break,
+                        Some(StreamEvent::StreamFailed { .. }) | None => {
+                            failed = true;
+                            break;
+                        }
+                    },
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+                }
+            }
+            if failed {
+                fail(&state, &task_id, "模型调用失败");
+                return;
+            }
+            eprintln!(
+                "task draft stream settled: task={task_id} chunks={chunks} bytes={}",
+                text.len()
+            );
             if text.trim().is_empty() {
                 fail(&state, &task_id, "模型没有返回报告草稿");
                 return;
