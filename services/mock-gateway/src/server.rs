@@ -374,6 +374,15 @@ pub struct AppState {
     pub(crate) next_poke_order: Arc<Mutex<u64>>,
     pub(crate) stream_selections: Arc<Mutex<HashMap<String, SxsSelection>>>,
     pub(crate) stream_state_path: Option<PathBuf>,
+    /// ST-2: in-flight session streams, keyed by
+    /// `session_id` (S-13 single-flight guard and S-09
+    /// in-flight projection share this table: an entry
+    /// with status `Streaming` means a stream is in
+    /// flight for that session). Memory only, never
+    /// persisted; a restart drops it. A retained
+    /// zero-text failed entry (Q-ST2-02a) stays until its
+    /// retention window passes, and never blocks a send.
+    pub(crate) session_streams: Arc<Mutex<HashMap<String, crate::SessionStreamState>>>,
     pub(crate) voice_custom: Arc<Mutex<HashMap<String, CustomVoice>>>,
     pub(crate) voice_active: Arc<Mutex<Option<String>>>,
     pub(crate) voice_pipeline: Arc<Mutex<Option<String>>>,
@@ -810,6 +819,7 @@ impl AppState {
             next_poke_order: Arc::new(Mutex::new(1)),
             stream_selections: Arc::new(Mutex::new(HashMap::new())),
             stream_state_path: None,
+            session_streams: Arc::new(Mutex::new(HashMap::new())),
             voice_custom: Arc::new(Mutex::new(
                 crate::voice_store::custom_voice_seeds()
                     .into_iter()

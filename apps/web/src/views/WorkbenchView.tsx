@@ -190,6 +190,12 @@ export function WorkbenchView(props: WorkbenchViewProps) {
   const [streamCancelled, setStreamCancelled] = useState(false);
   const [streamNotice, setStreamNotice] = useState("");
   const [streamBusy, setStreamBusy] = useState(false);
+  // ST-2 session streaming: the provisional assistant text
+  // folded from in-flight deltas. It is discarded on settle
+  // and replaced by the persisted turn (S-09) — provisional
+  // text is never added to the persisted one.
+  const [streamingText, setStreamingText] = useState<string | null>(null);
+  const streamingSeenIds = useRef<Set<string>>(new Set());
   const selectionToken = useRef(0);
   // P0-R R5 Inbox section: open rows only, from the gateway;
   // no push, no reminder mechanism beyond the open count.
@@ -853,18 +859,99 @@ export function WorkbenchView(props: WorkbenchViewProps) {
     }
   }
 
+  // ST-2: streaming send. `sendStream` returns 202 +
+  // stream_id (or, with no key, the echo record at once);
+  // the view then subscribes and long-polls the in-flight
+  // deltas into a provisional message until a terminal
+  // event (`message_done` / `stream_failed`), then
+  // discards the provisional text and re-fetches the
+  // persisted turn (S-09). The send button stays disabled
+  // for the whole stream (S-13 single-flight, client side).
   async function sendSession() {
     if (!sessionDetail || sending || !composer.trim()) return;
+    const sessionId = sessionDetail.sessionId;
+    const token = selectionToken.current;
+    const sentAt = Date.now();
+    const text = composer;
     setSending(true);
     setDetailError("");
+    setStreamingText(null);
+    streamingSeenIds.current = new Set();
     try {
-      const updated = await sessions.send(sessionDetail.sessionId, composer);
-      setSessionDetail(updated);
+      const started = await sessions.sendStream(sessionId, text);
+      if (selectionToken.current !== token) return;
+      if (started.record) {
+        // No-key echo (S-12): the gateway answered
+        // synchronously with a full record, no stream.
+        setSessionDetail(started.record);
+        setComposer("");
+        await refreshList();
+        await refreshUnread();
+        return;
+      }
+      if (!started.streamId) {
+        setDetailError("流式发送未返回 stream_id。");
+        return;
+      }
       setComposer("");
+      // Show the persisted user turn at once; the
+      // assistant reply arrives as in-flight deltas below.
+      setSessionDetail(await sessions.get(sessionId));
+      await refreshList();
+      const sub = await streams.subscribe(sessionId);
+      let cursor = sub.cursor;
+      let terminal = false;
+      while (!terminal && selectionToken.current === token) {
+        let page;
+        try {
+          page = await streams.streamEvents(sub.subscriptionId, cursor, 25000);
+        } catch (e) {
+          // S-09: the in-flight cursor died at settle
+          // ("unknown cursor") — re-sync from the
+          // persisted record and stop polling.
+          if (errText(e).includes("HTTP 400")) break;
+          throw e;
+        }
+        cursor = page.cursor;
+        if (page.cancelled) {
+          terminal = true;
+          break;
+        }
+        for (const event of page.events) {
+          if (
+            event.type === "delta.text_append" &&
+            event.text &&
+            event.id.startsWith("stream:") &&
+            !streamingSeenIds.current.has(event.id)
+          ) {
+            streamingSeenIds.current.add(event.id);
+            setStreamingText((prev) => (prev ?? "") + (event.text ?? ""));
+          } else if (
+            event.type === "delta.message_done" ||
+            event.type === "delta.stream_failed"
+          ) {
+            terminal = true;
+          }
+        }
+        if (terminal) break;
+        if (page.events.length === 0) {
+          // The stream may have settled before this
+          // subscription caught up (subscribe-after-settle):
+          // re-fetch and stop if the assistant turn is there.
+          const current = await sessions.get(sessionId);
+          const settled = current.turns.some(
+            (turn) => turn.role === "assistant" && turn.createdMs >= sentAt - 1000,
+          );
+          if (settled) break;
+        }
+      }
+      if (selectionToken.current !== token) return;
+      setStreamingText(null);
+      setSessionDetail(await sessions.get(sessionId));
       await refreshList();
       await refreshUnread();
     } catch (e) {
-      setDetailError(errText(e));
+      if (selectionToken.current === token) setDetailError(errText(e));
     } finally {
       setSending(false);
     }
@@ -943,13 +1030,18 @@ export function WorkbenchView(props: WorkbenchViewProps) {
 
   // Switching sessions drops the stream view: subscriptions
   // belong to one thread, and the event list must not leak
-  // across threads.
+  // across threads. An in-flight send is abandoned with
+  // the switch: the server still settles it, but this view
+  // stops polling and re-enables sending here.
   useEffect(() => {
     setStreamSubscriptionId(null);
     setStreamCursor(null);
     setStreamEvents([]);
     setStreamCancelled(false);
     setStreamNotice("");
+    setStreamingText(null);
+    streamingSeenIds.current = new Set();
+    setSending(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionDetail?.sessionId]);
 
@@ -996,8 +1088,12 @@ export function WorkbenchView(props: WorkbenchViewProps) {
     try {
       const result = await streams.cancel(sessionDetail.sessionId);
       setStreamCancelled(true);
+      // ST-2: /chat/cancel now also interrupts an
+      // in-flight session stream (S-03); the kept text
+      // settles as cancelled and is re-fetched by the
+      // streaming poll loop.
       setStreamNotice(
-        `已取消 ${result.cancelledSubscriptions} 个订阅。取消只停事件投递，不中断模型调用。`,
+        `已取消 ${result.cancelledSubscriptions} 个订阅；在途流式请求已中断（若有），已显示文本保留并标为已取消。`,
       );
     } catch (e) {
       setDetailError(errText(e));
@@ -1373,6 +1469,8 @@ export function WorkbenchView(props: WorkbenchViewProps) {
                       <div className="role">
                         {turn.role === "user" ? "你" : "助手"}
                         {turn.model ? ` · ${turn.model}` : ""}
+                        {turn.finishReason === "cancelled" ? " · 已取消" : ""}
+                        {turn.finishReason === "failed" ? " · 已失败" : ""}
                       </div>
                       <div className="text">{turn.text}</div>
                       <button type="button" onClick={() => void deleteTurn(index)}>删除</button>
@@ -1380,6 +1478,14 @@ export function WorkbenchView(props: WorkbenchViewProps) {
                   ),
                 )}
               </div>
+              {streamingText !== null && (
+                <div className="messages">
+                  <div className="message assistant">
+                    <div className="role">助手 · 生成中…</div>
+                    <div className="text">{streamingText}</div>
+                  </div>
+                </div>
+              )}
               <div className="row">
                 <input
                   aria-label="会话输入"

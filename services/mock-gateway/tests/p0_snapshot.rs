@@ -242,6 +242,10 @@ fn session_store_snapshot() {
         created_ms: 1,
         model: None,
         finish_reason: None,
+        reasoning: None,
+        usage_prompt_tokens: None,
+        usage_completion_tokens: None,
+        usage_reasoning_tokens: None,
         deleted: false,
     };
     append_session(

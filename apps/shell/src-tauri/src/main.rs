@@ -311,6 +311,7 @@ fn main() {
             session_commands::session_list,
             session_commands::session_get,
             session_commands::session_send,
+            session_commands::session_send_stream,
             session_commands::session_delete,
             session_commands::session_list_including_archived,
             session_commands::session_pin,

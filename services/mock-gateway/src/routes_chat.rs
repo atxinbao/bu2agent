@@ -6,6 +6,9 @@
 //! - GET  /sessions/list        -> session summaries (deleted hidden)
 //! - GET  /sessions/get         -> full session record
 //! - POST /sessions/send        -> append turn + model reply
+//!   (`stream: true` starts a session stream, ST-2: 202 +
+//!   stream_id, background task, settle on done / cancel /
+//!   fail; per-session single-flight 409)
 //! - POST /sessions/delete      -> tombstone (hidden, not erased)
 //!
 //! Chat routes: /chat (14) + /api/chat (4) + /sessions (5) + /session (5) = 28 routes.
@@ -33,19 +36,22 @@ use serde::{Deserialize, Serialize};
 
 use agent_desktop::gateway::SubscriptionRecord;
 use crate::chat_store::{append_chat_state, ChatStateLine, SeenMarker, CHAT_THEMES};
-use crate::deepseek::DeepseekOutcome;
+use crate::deepseek::{DeepseekOutcome, StreamHandle, StreamStartError};
 use crate::routes_common::{bad_request, now_ms};
 use crate::server::AppState;
 use crate::session_store::{
     append_session, select_context, session_number, title_from, SessionRecord, SessionTurn,
     MAX_INPUT_BYTES,
 };
+use crate::sse::{StreamEvent, StreamUsage};
 use crate::stream_store::{
-    append_stream_line, events_after, last_event_id, project_thread_events, StreamLine,
-    StreamOpen, StreamPoke, StreamSubscription, SxsSelection,
+    append_stream_line, events_after, last_event_id, project_session_stream_events,
+    project_thread_events, ProjectedEvent, StreamLine, StreamOpen, StreamPoke, StreamSubscription,
+    SxsSelection,
 };
 use crate::{
-    apply_records, seed_history, start_stream, ChatMessage, CancellableStream,
+    apply_records, seed_history, start_stream, ChatMessage, CancellableStream, SessionStreamState,
+    SessionStreamStatus, SESSION_STREAM_RETAINED_MS,
 };
 
 
@@ -483,8 +489,12 @@ pub(crate) async fn chat_search(
 // channel over a thread's visible turns, thread-level
 // cancel, subscription-style stream open, poke event
 // injection, and record-only sxs.select. Events are a
-// projection, not a live token stream; cancel stops
-// delivery, never an in-flight model call.
+// projection, not a live token stream, except for ST-2
+// session streams: their in-flight deltas are projected
+// from the in-memory buffer until settle, then the
+// persisted turn takes over (S-09). Cancel stops
+// delivery and, since ST-2, also interrupts an in-flight
+// session stream for that thread (S-03).
 
 pub(crate) fn stream_thread_exists(state: &AppState, thread_id: &str) -> bool {
     let sessions = state.sessions.lock().expect("session lock");
@@ -542,7 +552,7 @@ pub(crate) async fn chat_subscribe(
             .into_response();
     };
     let pokes = stream_thread_pokes(&state, &req.thread_id);
-    let events = project_thread_events(&turns, &pokes, &req.thread_id);
+    let events = project_session_events(&state, &req.thread_id, &turns, &pokes);
     let cursor = last_event_id(&events);
     let mut id_guard = state.next_subscription_id.lock().expect("subscription id lock");
     let number = *id_guard;
@@ -630,7 +640,8 @@ pub(crate) async fn chat_stream_events(
                 .into_response();
         };
         let pokes = stream_thread_pokes(&state, &subscription.thread_id);
-        let events = project_thread_events(&turns, &pokes, &subscription.thread_id);
+        let events =
+            project_session_events(&state, &subscription.thread_id, &turns, &pokes);
         match events_after(&events, &cursor) {
             None => {
                 return (
@@ -691,6 +702,21 @@ pub(crate) async fn chat_cancel(
     }
     for line in &cancelled_lines {
         persist_stream_line(&state, line);
+    }
+    // ST-2 (S-03): interrupt an in-flight session stream
+    // for this thread. The parent task sees the flag on
+    // its next tick, aborts the provider request, and
+    // settles as cancelled. Cancelling with no stream in
+    // flight is a no-op for the stream.
+    if let Some(entry) = state
+        .session_streams
+        .lock()
+        .expect("session streams lock")
+        .get_mut(&req.thread_id)
+    {
+        if entry.status == SessionStreamStatus::Streaming {
+            entry.cancel_requested = true;
+        }
     }
     Json(serde_json::json!({
         "thread_id": req.thread_id,
@@ -809,6 +835,9 @@ pub(crate) struct SessionGetQuery {
 pub(crate) struct SessionSendDto {
     session_id: String,
     text: String,
+    /// ST-2 (S-10): opt-in streaming. Absent or false is
+    /// the non-streaming path, byte for byte.
+    stream: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -914,10 +943,16 @@ pub(crate) async fn sessions_send(
     if text.len() > MAX_INPUT_BYTES {
         return bad_request("message too large");
     }
+    let want_stream = req.stream.unwrap_or(false);
     // Record the user turn first, then release the lock for the
     // model call: holding a std mutex across a 30 s await would
-    // stall every other session request.
-    let context = {
+    // stall every other session request. The single-flight
+    // guard (S-13) is checked here, before the user turn is
+    // appended, for stream and non-stream sends alike; a
+    // stream send also claims its guard entry in this same
+    // critical section, so no second send can slip in
+    // between the check and the claim.
+    let (context, stream_id) = {
         let mut sessions = state.sessions.lock().expect("session lock");
         let Some(record) = sessions.get_mut(&req.session_id) else {
             return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "unknown session" })))
@@ -925,6 +960,13 @@ pub(crate) async fn sessions_send(
         };
         if record.deleted {
             return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "unknown session" })))
+                .into_response();
+        }
+        if stream_in_flight(&state, &req.session_id) {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({ "error": "stream already in flight" })),
+            )
                 .into_response();
         }
         let context = select_context(&record.turns);
@@ -936,6 +978,10 @@ pub(crate) async fn sessions_send(
             created_ms: now,
             model: None,
             finish_reason: None,
+            reasoning: None,
+            usage_prompt_tokens: None,
+            usage_completion_tokens: None,
+            usage_reasoning_tokens: None,
             deleted: false,
         });
         if first_message && record.title.is_empty() {
@@ -944,8 +990,35 @@ pub(crate) async fn sessions_send(
         record.updated_ms = now;
         let snapshot = record.clone();
         persist_session(&state, &snapshot);
-        context
+        let stream_id = if want_stream {
+            let mut id_guard = state.next_stream_id.lock().expect("stream id lock");
+            let number = *id_guard;
+            *id_guard += 1;
+            drop(id_guard);
+            let stream_id = format!("stream-{number}");
+            state
+                .session_streams
+                .lock()
+                .expect("session streams lock")
+                .insert(
+                    req.session_id.clone(),
+                    SessionStreamState::new(
+                        stream_id.clone(),
+                        req.session_id.clone(),
+                        now_ms(),
+                    ),
+                );
+            Some(stream_id)
+        } else {
+            None
+        };
+        (context, stream_id)
     };
+    if let Some(stream_id) = stream_id {
+        return sessions_send_stream(state, req.session_id, text, context, stream_id)
+            .await
+            .into_response();
+    }
     let outcome = state.deepseek.reply_with_history(&context, &text).await;
     let (reply, model, finish_reason) = match outcome {
         DeepseekOutcome::Disabled => (text.clone(), None, None),
@@ -972,16 +1045,32 @@ pub(crate) async fn sessions_send(
                 .into_response();
         }
     };
+    match append_assistant_turn(&state, &req.session_id, reply, model, finish_reason, None, None) {
+        Some(updated) => Json(updated).into_response(),
+        // Deleted while the model was in flight: the delete
+        // wins, the late reply is dropped, never resurrecting
+        // the session.
+        None => (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "unknown session" })))
+            .into_response(),
+    }
+}
+
+/// Append one assistant turn and persist. Returns None
+/// when the session is gone or deleted (the "delete
+/// wins" rule): the caller answers 404.
+fn append_assistant_turn(
+    state: &AppState,
+    session_id: &str,
+    reply: String,
+    model: Option<String>,
+    finish_reason: Option<String>,
+    reasoning: Option<String>,
+    usage: Option<StreamUsage>,
+) -> Option<SessionRecord> {
     let mut sessions = state.sessions.lock().expect("session lock");
-    let Some(record) = sessions.get_mut(&req.session_id) else {
-        return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "unknown session" })))
-            .into_response();
-    };
+    let record = sessions.get_mut(session_id)?;
     if record.deleted {
-        // Deleted while the model was in flight: the delete wins,
-        // the late reply is dropped, never resurrecting the session.
-        return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "unknown session" })))
-            .into_response();
+        return None;
     }
     record.turns.push(SessionTurn {
         role: "assistant".to_string(),
@@ -989,12 +1078,312 @@ pub(crate) async fn sessions_send(
         created_ms: now_ms(),
         model,
         finish_reason,
+        reasoning,
+        usage_prompt_tokens: usage.as_ref().map(|u| u.prompt_tokens),
+        usage_completion_tokens: usage.as_ref().map(|u| u.completion_tokens),
+        usage_reasoning_tokens: usage.as_ref().and_then(|u| u.reasoning_tokens),
         deleted: false,
     });
     record.updated_ms = now_ms();
     let updated = record.clone();
-    persist_session(&state, &updated);
-    Json(updated).into_response()
+    persist_session(state, &updated);
+    Some(updated)
+}
+
+// --- ST-2 session streaming (S-02/S-03/S-04/S-09/S-13) ---
+
+/// ST-2: true when a stream is in flight for this
+/// session. A retained zero-text failed entry never
+/// counts as in flight; expired retained entries are
+/// pruned here (lazy expiry, no sweeper).
+fn stream_in_flight(state: &AppState, session_id: &str) -> bool {
+    let mut streams = state.session_streams.lock().expect("session streams lock");
+    match streams.get(session_id) {
+        Some(entry) if entry.status == SessionStreamStatus::Failed => {
+            let expired = entry
+                .settled_ms
+                .map(|s| now_ms().saturating_sub(s) > SESSION_STREAM_RETAINED_MS)
+                .unwrap_or(true);
+            if expired {
+                streams.remove(session_id);
+            }
+            false
+        }
+        Some(entry) => entry.status == SessionStreamStatus::Streaming,
+        None => false,
+    }
+}
+
+fn remove_session_stream(state: &AppState, session_id: &str) {
+    state
+        .session_streams
+        .lock()
+        .expect("session streams lock")
+        .remove(session_id);
+}
+
+/// ST-2: a clone of the session's stream state for
+/// projection, pruning an expired retained entry.
+/// Returns None when there is no entry.
+fn session_stream_snapshot(state: &AppState, session_id: &str) -> Option<SessionStreamState> {
+    let mut streams = state.session_streams.lock().expect("session streams lock");
+    let entry = streams.get(session_id)?;
+    if entry.status == SessionStreamStatus::Failed {
+        let expired = entry
+            .settled_ms
+            .map(|s| now_ms().saturating_sub(s) > SESSION_STREAM_RETAINED_MS)
+            .unwrap_or(true);
+        if expired {
+            streams.remove(session_id);
+            return None;
+        }
+    }
+    Some(entry.clone())
+}
+
+fn cancel_requested(state: &AppState, session_id: &str) -> bool {
+    state
+        .session_streams
+        .lock()
+        .expect("session streams lock")
+        .get(session_id)
+        .is_some_and(|e| e.cancel_requested)
+}
+
+fn append_stream_delta(state: &AppState, session_id: &str, chunk: String) {
+    if let Some(entry) = state
+        .session_streams
+        .lock()
+        .expect("session streams lock")
+        .get_mut(session_id)
+    {
+        if entry.status == SessionStreamStatus::Streaming {
+            entry.deltas.push(chunk);
+        }
+    }
+}
+
+fn append_stream_reasoning(state: &AppState, session_id: &str, chunk: String) {
+    if let Some(entry) = state
+        .session_streams
+        .lock()
+        .expect("session streams lock")
+        .get_mut(session_id)
+    {
+        if entry.status == SessionStreamStatus::Streaming {
+            entry.accumulated_reasoning.push_str(&chunk);
+        }
+    }
+}
+
+/// ST-2: persisted projection plus the session's
+/// in-flight events, appended after (S-09). The
+/// in-flight ids live in a different space
+/// (`stream:{id}:{seq}`) from the persisted ones
+/// (`turn:{index}:*`); after settle the in-flight
+/// cursor is unknown and the client re-syncs.
+fn project_session_events(
+    state: &AppState,
+    thread_id: &str,
+    turns: &[SessionTurn],
+    pokes: &[StreamPoke],
+) -> Vec<ProjectedEvent> {
+    let mut events = project_thread_events(turns, pokes, thread_id);
+    if let Some(stream) = session_stream_snapshot(state, thread_id) {
+        events.extend(project_session_stream_events(&stream, now_ms()));
+    }
+    events
+}
+
+/// ST-2: the stream half of `sessions_send`. The guard
+/// entry already exists (claimed in `sessions_send`
+/// before the model call); this only starts the stream
+/// and spawns the parent task. `Disabled` echoes once
+/// like the non-stream path (S-12); `Denied` is a 403
+/// with no stream and no assistant turn.
+async fn sessions_send_stream(
+    state: AppState,
+    session_id: String,
+    text: String,
+    context: Vec<(String, String)>,
+    stream_id: String,
+) -> impl IntoResponse {
+    match state.deepseek.reply_stream(&context, &text).await {
+        Err(StreamStartError::Disabled) => {
+            remove_session_stream(&state, &session_id);
+            match append_assistant_turn(&state, &session_id, text, None, None, None, None) {
+                Some(updated) => Json(updated).into_response(),
+                None => {
+                    (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "unknown session" })))
+                        .into_response()
+                }
+            }
+        }
+        Err(StreamStartError::Denied(pattern)) => {
+            remove_session_stream(&state, &session_id);
+            (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "error": "network rule denied model call",
+                    "rule": pattern,
+                })),
+            )
+                .into_response()
+        }
+        Ok(handle) => {
+            let task_state = state.clone();
+            tokio::spawn(drive_session_stream(task_state, session_id.clone(), handle));
+            (
+                StatusCode::ACCEPTED,
+                Json(serde_json::json!({ "stream_id": stream_id, "session_id": session_id })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// ST-2: the parent task behind one session stream. It
+/// owns the `StreamHandle` and drains its events into
+/// the shared `SessionStreamState`; it is never aborted
+/// itself. Cancel arrives through `cancel_requested`,
+/// checked at the top of the loop and on a 100 ms tick
+/// (ST2-J1: no `AbortHandle` plumbing, no deepseek.rs
+/// API change): on cancel it aborts the handle and the
+/// drain ends, settling as cancelled. On `Finished` /
+/// `StreamFailed` / channel close it settles as done /
+/// failed — unless the cancel flag is set, which wins.
+async fn drive_session_stream(
+    state: AppState,
+    session_id: String,
+    mut handle: StreamHandle,
+) {
+    let mut finish_reason: Option<String> = None;
+    let mut usage: Option<StreamUsage> = None;
+    let mut failed = false;
+    loop {
+        if cancel_requested(&state, &session_id) {
+            handle.abort();
+        }
+        tokio::select! {
+            event = handle.events().recv() => {
+                match event {
+                    Some(StreamEvent::TextDelta(chunk)) => {
+                        append_stream_delta(&state, &session_id, chunk);
+                    }
+                    Some(StreamEvent::ReasoningDelta(chunk)) => {
+                        append_stream_reasoning(&state, &session_id, chunk);
+                    }
+                    Some(StreamEvent::Finished { finish_reason: fr, usage: u }) => {
+                        finish_reason = Some(fr);
+                        usage = u;
+                        break;
+                    }
+                    Some(StreamEvent::StreamFailed { .. }) => {
+                        failed = true;
+                        break;
+                    }
+                    None => {
+                        // The driver exited without a terminal
+                        // event (it was aborted): without a
+                        // cancel flag this is a failure, never
+                        // a silent success.
+                        if !cancel_requested(&state, &session_id) {
+                            failed = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                if cancel_requested(&state, &session_id) {
+                    handle.abort();
+                }
+            }
+        }
+    }
+    settle_session_stream(&state, &session_id, finish_reason, usage, failed);
+}
+
+/// ST-2: settle one session stream. The accumulated
+/// buffers are snapshotted first (short lock); then,
+/// under the sessions lock, the assistant turn is
+/// written and persisted and the guard is released in
+/// the same critical section, so a new send can never
+/// interleave between the turn write and the release.
+/// A deleted session drops the late settle ("delete
+/// wins"). `cancel_requested` wins over a `Finished`
+/// event that raced it.
+fn settle_session_stream(
+    state: &AppState,
+    session_id: &str,
+    finish_reason: Option<String>,
+    usage: Option<StreamUsage>,
+    failed: bool,
+) {
+    let Some(snapshot) = session_stream_snapshot(state, session_id) else {
+        return;
+    };
+    let cancelled = snapshot.cancel_requested;
+    let text = snapshot.accumulated_text();
+    let reasoning = snapshot.accumulated_reasoning.clone();
+    // Q-ST2-01a: a content_filter finish settles as a
+    // failed turn with the arrived text and reasoning
+    // discarded (never persisted, never projected).
+    let content_filter = finish_reason.as_deref() == Some("content_filter");
+    let (text, reasoning, finish_reason, write_turn) = if cancelled {
+        (text, reasoning, Some("cancelled".to_string()), true)
+    } else if failed {
+        if text.is_empty() && reasoning.is_empty() {
+            // Q-ST2-02a: a zero-text failure writes no
+            // turn; the entry is retained below so the
+            // `stream_failed` signal stays projectable
+            // (ST2-J2).
+            (String::new(), String::new(), Some("failed".to_string()), false)
+        } else {
+            (text, reasoning, Some("failed".to_string()), true)
+        }
+    } else if content_filter {
+        (String::new(), String::new(), Some("failed".to_string()), true)
+    } else {
+        (text, reasoning, finish_reason, true)
+    };
+    let model = Some(state.deepseek.config().model.clone());
+    let mut sessions = state.sessions.lock().expect("session lock");
+    let Some(record) = sessions.get_mut(session_id) else {
+        drop(sessions);
+        remove_session_stream(state, session_id);
+        return;
+    };
+    if record.deleted {
+        drop(sessions);
+        remove_session_stream(state, session_id);
+        return;
+    }
+    if write_turn {
+        record.turns.push(SessionTurn {
+            role: "assistant".to_string(),
+            text,
+            created_ms: now_ms(),
+            model,
+            finish_reason: finish_reason.clone(),
+            reasoning: if reasoning.is_empty() { None } else { Some(reasoning) },
+            usage_prompt_tokens: usage.as_ref().map(|u| u.prompt_tokens),
+            usage_completion_tokens: usage.as_ref().map(|u| u.completion_tokens),
+            usage_reasoning_tokens: usage.as_ref().and_then(|u| u.reasoning_tokens),
+            deleted: false,
+        });
+        record.updated_ms = now_ms();
+        let updated = record.clone();
+        persist_session(state, &updated);
+    }
+    let mut streams = state.session_streams.lock().expect("session streams lock");
+    if write_turn {
+        streams.remove(session_id);
+    } else if let Some(entry) = streams.get_mut(session_id) {
+        entry.status = SessionStreamStatus::Failed;
+        entry.finish_reason = finish_reason;
+        entry.settled_ms = Some(now_ms());
+    }
 }
 
 pub(crate) async fn sessions_delete(
@@ -1010,6 +1399,19 @@ pub(crate) async fn sessions_delete(
     record.updated_ms = now_ms();
     let updated = record.clone();
     persist_session(&state, &updated);
+    // ST-2: a deleted session's in-flight stream is
+    // aborted; its late settle is dropped by the
+    // "delete wins" rule in `settle_session_stream`.
+    if let Some(entry) = state
+        .session_streams
+        .lock()
+        .expect("session streams lock")
+        .get_mut(&req.session_id)
+    {
+        if entry.status == SessionStreamStatus::Streaming {
+            entry.cancel_requested = true;
+        }
+    }
     Json(serde_json::json!({ "session_id": updated.session_id, "deleted": true })).into_response()
 }
 

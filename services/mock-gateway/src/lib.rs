@@ -202,6 +202,78 @@ impl Default for CancellableStream {
     }
 }
 
+/// ST-2: terminal state of a session stream. Only
+/// `Streaming` holds the single-flight guard (S-13): a
+/// retained `Failed` entry (Q-ST2-02a, zero-text failure
+/// with no turn written) never blocks a new send.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionStreamStatus {
+    Streaming,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+/// ST-2: in-memory state of one session stream (S-09 /
+/// S-13). Keyed by `session_id` in
+/// `AppState::session_streams`. The buffer lives here
+/// only — it is never persisted, and a restart drops it.
+/// `deltas` holds one entry per `TextDelta` chunk, in
+/// arrival order; the projection emits one
+/// `delta.text_append` per entry (`stream:{id}:{seq}`).
+/// `StreamHandle` is NOT stored here: the parent task
+/// holds it, and cancel arrives through
+/// `cancel_requested`, which the parent checks on a
+/// 100 ms tick (ST2-J1).
+#[derive(Debug, Clone)]
+pub struct SessionStreamState {
+    pub stream_id: String,
+    pub session_id: String,
+    pub deltas: Vec<String>,
+    pub accumulated_reasoning: String,
+    pub status: SessionStreamStatus,
+    pub finish_reason: Option<String>,
+    pub usage: Option<crate::sse::StreamUsage>,
+    pub cancel_requested: bool,
+    pub created_ms: u64,
+    /// Set when a zero-text failed stream settles with no
+    /// turn written (Q-ST2-02a). The entry is retained so
+    /// the `stream_failed` signal stays projectable until
+    /// it expires (see `SESSION_STREAM_RETAINED_MS`).
+    pub settled_ms: Option<u64>,
+}
+
+/// ST-2: how long a retained zero-text failed entry
+/// stays projectable. A polling client long-polls at
+/// most 25 s, so 60 s gives it at least two chances to
+/// observe the `stream_failed` signal; expiry is lazy
+/// (pruned on the next access for that session), there
+/// is no sweeper (ST2-J2).
+pub const SESSION_STREAM_RETAINED_MS: u64 = 60_000;
+
+impl SessionStreamState {
+    pub fn new(stream_id: String, session_id: String, created_ms: u64) -> Self {
+        Self {
+            stream_id,
+            session_id,
+            deltas: Vec::new(),
+            accumulated_reasoning: String::new(),
+            status: SessionStreamStatus::Streaming,
+            finish_reason: None,
+            usage: None,
+            cancel_requested: false,
+            created_ms,
+            settled_ms: None,
+        }
+    }
+
+    /// Text accumulated so far: the deltas concatenated.
+    /// Computed, never stored twice.
+    pub fn accumulated_text(&self) -> String {
+        self.deltas.concat()
+    }
+}
+
 /// Approval gate for a tool call. This is the Mock Gateway side
 /// of the check: it must agree with the Rust client gate, and
 /// it runs even when the frontend is bypassed.

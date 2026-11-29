@@ -46,6 +46,19 @@ pub struct SessionTurn {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finish_reason: Option<String>,
+    /// ST-2 (S-05): the provider's `reasoning_content`
+    /// deltas, accumulated. Never enters `text`, never
+    /// enters model context, never shown in this track.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
+    /// ST-2 (S-06): final-chunk usage, when the provider
+    /// reports it. No cost math, no UI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_prompt_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_completion_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_reasoning_tokens: Option<u64>,
     /// Task 18: chat.delete-turn is a tombstone, not erasure.
     /// Deleted turns stay in the snapshot lines (like deleted
     /// sessions) but are hidden from the message list, the
@@ -169,7 +182,7 @@ mod tests {
     use super::*;
 
     fn turn(role: &str, text: &str) -> SessionTurn {
-        SessionTurn { role: role.to_string(), text: text.to_string(), created_ms: 0, model: None, finish_reason: None, deleted: false }
+        SessionTurn { role: role.to_string(), text: text.to_string(), created_ms: 0, model: None, finish_reason: None, reasoning: None, usage_prompt_tokens: None, usage_completion_tokens: None, usage_reasoning_tokens: None, deleted: false }
     }
 
     fn pair_turns(count: usize) -> Vec<SessionTurn> {
@@ -248,5 +261,36 @@ mod tests {
             serde_json::from_str(r#"{"session_id":"session-1","title":"","created_ms":0,"updated_ms":0,"turns":[]}"#)
                 .expect("parse");
         assert!(!record.deleted);
+    }
+
+    /// ST-2: old snapshots predate the reasoning / usage
+    /// fields and must still parse (serde default); new
+    /// fields round-trip when present.
+    #[test]
+    fn st2_new_turn_fields_default_and_round_trip() {
+        let old: SessionTurn = serde_json::from_str(
+            r#"{"role":"assistant","text":"hi","created_ms":7,"model":"deepseek-flash","finish_reason":"stop"}"#,
+        )
+        .expect("parse old turn");
+        assert_eq!(old.reasoning, None);
+        assert_eq!(old.usage_prompt_tokens, None);
+        assert_eq!(old.usage_completion_tokens, None);
+        assert_eq!(old.usage_reasoning_tokens, None);
+        let mut full = turn("assistant", "hi");
+        full.reasoning = Some("thinking".to_string());
+        full.usage_prompt_tokens = Some(10);
+        full.usage_completion_tokens = Some(4);
+        full.usage_reasoning_tokens = Some(2);
+        let back: SessionTurn =
+            serde_json::from_str(&serde_json::to_string(&full).expect("encode")).expect("parse");
+        assert_eq!(back.reasoning.as_deref(), Some("thinking"));
+        assert_eq!(back.usage_prompt_tokens, Some(10));
+        assert_eq!(back.usage_completion_tokens, Some(4));
+        assert_eq!(back.usage_reasoning_tokens, Some(2));
+        // Absent optionals are skipped on the wire, like
+        // `model` / `finish_reason` before them.
+        let wire = serde_json::to_string(&old).expect("encode");
+        assert!(!wire.contains("reasoning"));
+        assert!(!wire.contains("usage_"));
     }
 }

@@ -63,6 +63,26 @@ struct SessionSendRequest {
     text: String,
 }
 
+/// ST-2: the outcome of a streaming send. Either the
+/// stream started (`stream_id` set, `record` none) or the
+/// gateway answered synchronously with a full record
+/// (no-key echo, `stream_id` none). The field names are
+/// snake_case so the Tauri command returns the same JSON
+/// the HTTP gateway returns.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionStreamStart {
+    pub stream_id: Option<String>,
+    pub session_id: String,
+    pub record: Option<SessionRecord>,
+}
+
+#[derive(Debug, Serialize)]
+struct SessionSendStreamRequest {
+    session_id: String,
+    text: String,
+    stream: bool,
+}
+
 #[derive(Debug, Serialize)]
 struct SessionDeleteRequest {
     session_id: String,
@@ -117,6 +137,32 @@ impl SessionClient {
         })
         .map_err(|_| transport_error("cannot encode session send request"))?;
         self.http.post_json("/sessions/send", &body)
+    }
+
+    /// ST-2: start a streaming send. Returns the stream
+    /// start (202) or, with no key, the echo record (200).
+    pub fn send_stream(&self, session_id: &str, text: &str) -> Result<SessionStreamStart> {
+        let body = serde_json::to_string(&SessionSendStreamRequest {
+            session_id: session_id.to_string(),
+            text: text.to_string(),
+            stream: true,
+        })
+        .map_err(|_| transport_error("cannot encode session stream request"))?;
+        let value: serde_json::Value = self.http.post_json("/sessions/send", &body)?;
+        if let Some(stream_id) = value.get("stream_id").and_then(|v| v.as_str()) {
+            return Ok(SessionStreamStart {
+                stream_id: Some(stream_id.to_string()),
+                session_id: value
+                    .get("session_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(session_id)
+                    .to_string(),
+                record: None,
+            });
+        }
+        let record: SessionRecord = serde_json::from_value(value)
+            .map_err(|_| transport_error("mock gateway returned invalid session record"))?;
+        Ok(SessionStreamStart { stream_id: None, session_id: record.session_id.clone(), record: Some(record) })
     }
 
     pub fn delete(&self, session_id: &str) -> Result<()> {

@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   SessionGateway,
   SessionRecord,
+  SessionStreamStart,
   SessionSummary,
   SessionTurn,
 } from "./session_client";
@@ -74,6 +75,20 @@ function toSummary(server: ServerSessionSummary): SessionSummary {
   };
 }
 
+interface ServerSessionStreamStart {
+  stream_id: string | null;
+  session_id: string;
+  record: ServerSessionRecord | null;
+}
+
+function toStreamStart(server: ServerSessionStreamStart): SessionStreamStart {
+  return {
+    streamId: server.stream_id,
+    sessionId: server.session_id,
+    record: server.record ? toRecord(server.record) : null,
+  };
+}
+
 // Session line over Tauri invoke, backed by the Rust SessionClient.
 // Invoke argument keys are snake_case to match the Rust
 // command parameters exactly.
@@ -104,6 +119,14 @@ export class InvokeSessionClient implements SessionGateway {
       text,
     });
     return toRecord(record);
+  }
+
+  async sendStream(sessionId: string, text: string): Promise<SessionStreamStart> {
+    const started = await invoke<ServerSessionStreamStart>("session_send_stream", {
+      session_id: sessionId,
+      text,
+    });
+    return toStreamStart(started);
   }
 
   async delete(sessionId: string): Promise<void> {

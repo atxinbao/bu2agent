@@ -5,7 +5,7 @@
 //! never auto-approves or resumes anything else. Invoke argument
 //! keys are snake_case, matching the frontend clients.
 
-use agent_desktop::session_client::{SessionClient, SessionRecord, SessionSummary};
+use agent_desktop::session_client::{SessionClient, SessionRecord, SessionStreamStart, SessionSummary};
 use agent_desktop::UnifiedError;
 
 use crate::gateway_endpoint;
@@ -36,6 +36,14 @@ pub fn session_get(session_id: String) -> Result<SessionRecord, String> {
 #[tauri::command(rename_all = "snake_case")]
 pub fn session_send(session_id: String, text: String) -> Result<SessionRecord, String> {
     client()?.send(&session_id, &text).map_err(|e| err_string(&e))
+}
+
+/// ST-2: start a streaming send. Returns the stream start
+/// (202) or, with no key, the echo record (200) — the
+/// same two shapes the HTTP gateway returns.
+#[tauri::command(rename_all = "snake_case")]
+pub fn session_send_stream(session_id: String, text: String) -> Result<SessionStreamStart, String> {
+    client()?.send_stream(&session_id, &text).map_err(|e| err_string(&e))
 }
 
 #[tauri::command(rename_all = "snake_case")]

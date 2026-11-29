@@ -107,6 +107,23 @@ function toSummary(server: ServerSessionSummary): SessionSummary {
   };
 }
 
+// The outcome of a streaming send (ST-2): either the
+// stream started (`streamId` set, `record` null) or the
+// gateway answered synchronously with a full record
+// (no-key echo, `streamId` null). The view branches on
+// which half is set; it never invents turns.
+export interface SessionStreamStart {
+  streamId: string | null;
+  sessionId: string;
+  record: SessionRecord | null;
+}
+
+interface ServerSessionStreamStart {
+  stream_id: string | null;
+  session_id: string;
+  record: ServerSessionRecord | null;
+}
+
 // Transport-neutral surface used by the workbench view. The HTTP
 // client below and the invoke client both implement it, so the
 // view never knows which transport it runs on.
@@ -115,6 +132,7 @@ export interface SessionGateway {
   list(includeArchived?: boolean): Promise<SessionSummary[]>;
   get(sessionId: string): Promise<SessionRecord>;
   send(sessionId: string, text: string): Promise<SessionRecord>;
+  sendStream(sessionId: string, text: string): Promise<SessionStreamStart>;
   delete(sessionId: string): Promise<void>;
   pin(sessionId: string): Promise<SessionSummary>;
   unpin(sessionId: string): Promise<SessionSummary>;
@@ -167,6 +185,23 @@ export class SessionClient implements SessionGateway {
       body: JSON.stringify({ session_id: sessionId, text }),
     });
     return toRecord(record);
+  }
+
+  async sendStream(sessionId: string, text: string): Promise<SessionStreamStart> {
+    const response = await fetch(`${this.baseUrl}/sessions/send`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: sessionId, text, stream: true }),
+    });
+    if (!response.ok) {
+      throw new Error(`mock gateway returned HTTP ${response.status}`);
+    }
+    const value = (await response.json()) as ServerSessionStreamStart & ServerSessionRecord;
+    if (typeof value.stream_id === "string") {
+      return { streamId: value.stream_id, sessionId: value.session_id, record: null };
+    }
+    const record = toRecord(value as ServerSessionRecord);
+    return { streamId: null, sessionId: record.sessionId, record };
   }
 
   async delete(sessionId: string): Promise<void> {
