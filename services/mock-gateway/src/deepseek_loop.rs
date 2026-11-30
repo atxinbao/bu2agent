@@ -2,16 +2,19 @@
 //! 协议消息仅存内存，执行与审计仍由循环状态机管理。
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 use crate::deepseek::{DeepSeekConfig, DeepSeekCredentialBroker};
 use crate::loop_engine::{
-    BackendFuture, LoopModel, Message, ModelError, ModelReply, Proposal, WireCall,
+    BackendFuture, LoopModel, Message, ModelError, ModelReply, ProgressSink, Proposal,
+    StreamCancel, WireCall,
 };
 use crate::policy_store::NetworkRule;
+use crate::sse::{Decoded, SseDecoder, StreamEvent, StreamParser};
 
 /// pub(crate): P0-E snapshots digest the driving template, so
 /// the server's snapshot builder reads this constant rather
@@ -155,6 +158,58 @@ impl LoopModel for DeepSeekLoopModel {
             .await
         })
     }
+
+    /// ST-4: streaming version of `complete_with_rules`
+    /// — same request body with `stream: true`, same
+    /// deny and key discipline; the reply is assembled
+    /// from the stream (see `complete_streaming_inner`)
+    /// and `parse_response` still decides on the
+    /// complete message only.
+    fn complete_with_progress(
+        &self,
+        rules: Option<Vec<crate::policy_store::NetworkRule>>,
+        messages: Vec<Message>,
+        timeout: Duration,
+        progress: ProgressSink,
+        cancel: StreamCancel,
+    ) -> BackendFuture<Result<ModelReply, ModelError>> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.complete_streaming_inner(
+                rules,
+                messages,
+                timeout,
+                false,
+                progress,
+                cancel,
+            )
+            .await
+        })
+    }
+
+    /// ST-4: streaming version of
+    /// `complete_with_rules_research`.
+    fn complete_with_progress_research(
+        &self,
+        rules: Option<Vec<crate::policy_store::NetworkRule>>,
+        messages: Vec<Message>,
+        timeout: Duration,
+        progress: ProgressSink,
+        cancel: StreamCancel,
+    ) -> BackendFuture<Result<ModelReply, ModelError>> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.complete_streaming_inner(
+                rules,
+                messages,
+                timeout,
+                true,
+                progress,
+                cancel,
+            )
+            .await
+        })
+    }
 }
 
 impl DeepSeekLoopModel {
@@ -211,6 +266,324 @@ impl DeepSeekLoopModel {
         }
         let value = response.json::<Value>().await.map_err(http_error)?;
         parse_response(value)
+    }
+
+    /// ST-4: shared streaming completion: deny check,
+    /// POST with `stream: true`, SSE drain, assembly.
+    /// `research` picks the system prompt + tool
+    /// schemas (main vs research); the request body is
+    /// the non-streaming one with `stream: true`; the
+    /// reply is assembled from the stream and decided
+    /// by the unchanged `parse_response` on the
+    /// complete message only.
+    async fn complete_streaming_inner(
+        &self,
+        rules: Option<Vec<crate::policy_store::NetworkRule>>,
+        messages: Vec<Message>,
+        timeout: Duration,
+        research: bool,
+        progress: ProgressSink,
+        cancel: StreamCancel,
+    ) -> Result<ModelReply, ModelError> {
+        let this = self.clone();
+        let (system, schemas) = if research {
+            (RESEARCH_SYSTEM, research_tool_schemas())
+        } else {
+            (SYSTEM, tool_schemas())
+        };
+        let denied = match &rules {
+            Some(frozen) => {
+                let url = format!(
+                    "{}/chat/completions",
+                    this.config.base_url.trim_end_matches('/')
+                );
+                crate::policy_store::denied_rule(frozen, &url)
+            }
+            None => this.denied_pattern(),
+        };
+        if let Some(pattern) = denied {
+            return Err(ModelError::Denied(pattern));
+        }
+        let request = json!({
+            "model": this.config.model,
+            "messages": wire_messages(messages, system)?,
+            "tools": schemas,
+            "tool_choice": "auto",
+            "thinking": {"type":"disabled"},
+            "stream": true
+        });
+        // AO-6 (Q-AO6-02): the key comes from the broker at
+        // POST time, exactly as in `complete_inner`.
+        let mut response = this
+            .http
+            .post(format!(
+                "{}/chat/completions",
+                this.config.base_url.trim_end_matches('/')
+            ))
+            .bearer_auth(this.broker.key().ok_or(ModelError::Failed)?)
+            .json(&request)
+            .send()
+            .await
+            .map_err(http_error)?;
+        if !response.status().is_success() {
+            return Err(ModelError::Failed);
+        }
+        // No total timeout on the POST: the round limit
+        // (`timeout`, enforced by the engine's `run_work`)
+        // bounds the whole round. A stall is caught by
+        // the per-chunk inactivity deadline below, which
+        // maps to `Timeout` exactly like a stalled
+        // non-streaming call (the 30 s cap matches ST-1).
+        let inactivity = Duration::from_secs(30).min(timeout);
+        let mut deadline = Instant::now() + inactivity;
+        let mut decoder = SseDecoder::new();
+        let mut parser = StreamParser::new();
+        let mut assembly = StreamAssembly::new();
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(ModelError::Failed);
+            }
+            tokio::select! {
+                chunk = response.chunk() => {
+                    match chunk {
+                        Err(_) => return Err(ModelError::Failed),
+                        Ok(None) => {
+                            for decoded in decoder.finish() {
+                                assembly.extract(&decoded);
+                                for event in parser.feed(decoded) {
+                                    if cancel.load(Ordering::SeqCst) {
+                                        return Err(ModelError::Failed);
+                                    }
+                                    if let Some(reply) =
+                                        handle_stream_event(event, &mut assembly, &progress)?
+                                    {
+                                        return Ok(reply);
+                                    }
+                                }
+                            }
+                            return match parser.finish() {
+                                Some(event) => {
+                                    match handle_stream_event(event, &mut assembly, &progress) {
+                                        Ok(Some(reply)) => Ok(reply),
+                                        Ok(None) => Err(ModelError::Failed),
+                                        Err(e) => Err(e),
+                                    }
+                                }
+                                None => Err(ModelError::Failed),
+                            };
+                        }
+                        Ok(Some(bytes)) => {
+                            deadline = Instant::now() + inactivity;
+                            for decoded in decoder.feed(&bytes) {
+                                assembly.extract(&decoded);
+                                for event in parser.feed(decoded) {
+                                    if cancel.load(Ordering::SeqCst) {
+                                        return Err(ModelError::Failed);
+                                    }
+                                    if let Some(reply) =
+                                        handle_stream_event(event, &mut assembly, &progress)?
+                                    {
+                                        return Ok(reply);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                    if cancel.load(Ordering::SeqCst) {
+                        return Err(ModelError::Failed);
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(ModelError::Timeout);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// ST-4: fold one parser event into the assembly.
+/// Returns the settled `ModelReply` on `Finished`,
+/// `None` while the stream is still going.
+fn handle_stream_event(
+    event: StreamEvent,
+    assembly: &mut StreamAssembly,
+    progress: &ProgressSink,
+) -> Result<Option<ModelReply>, ModelError> {
+    match event {
+        StreamEvent::TextDelta(chunk) => {
+            assembly.text.push_str(&chunk);
+            progress(assembly.text.clone());
+            Ok(None)
+        }
+        StreamEvent::ReasoningDelta(_) => Ok(None),
+        StreamEvent::Finished {
+            finish_reason, ..
+        } => parse_response(assembly.message(&finish_reason)).map(Some),
+        StreamEvent::StreamFailed { .. } => Err(ModelError::Failed),
+    }
+}
+
+/// The in-flight assembly of one streamed model reply:
+/// text accumulates, and each tool call is merged from
+/// its shards. Only the complete message ever reaches
+/// `parse_response`, so tool decisions still wait for
+/// the whole reply (brief §2).
+#[derive(Default)]
+struct StreamAssembly {
+    text: String,
+    /// First-seen delta role, carried verbatim into the
+    /// assembled message so `parse_response`'s role
+    /// check sees what the provider sent — a spoofed
+    /// role fails exactly like the non-streaming reply.
+    /// "assistant" at assembly when no delta carried
+    /// a role (the normal provider shape).
+    role: Option<String>,
+    /// Shards merged in arrival order.
+    calls: Vec<AssembledCall>,
+}
+
+#[derive(Clone, Debug)]
+struct AssembledCall {
+    /// Shard key: the wire index when it is a u64,
+    /// else a fresh key that can never collide with a
+    /// wire index (counts down from u64::MAX, where
+    /// no real wire index — 0, 1, 2, ... — can land).
+    key: u64,
+    /// The first shard's call object, kept verbatim:
+    /// every key — id, type, index (even a bad one),
+    /// and any unknown key — survives, so
+    /// `parse_response`'s envelope check sees exactly
+    /// what the provider sent. Only function.name and
+    /// function.arguments accumulate across shards;
+    /// they are written back into `raw` at assembly.
+    raw: Value,
+    name: String,
+    arguments: String,
+}
+
+impl StreamAssembly {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// Pull the role and any `tool_calls` shards out
+    /// of one raw `data:` payload. The ST-1 parser
+    /// drops these deltas, so the loop reads them here
+    /// from the decoded payload; text, reasoning,
+    /// finish and the S-11 malformed rules still come
+    /// from the parser (text is NOT read here — the
+    /// parser's TextDelta already feeds it, and
+    /// reading it twice would double the text).
+    fn extract(&mut self, decoded: &Decoded) {
+        let Decoded::Data(payload) = decoded else {
+            return;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(payload) else {
+            return;
+        };
+        let Some(delta) = value
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .and_then(|c| c.first())
+            .and_then(|c| c.get("delta"))
+            .and_then(|d| d.as_object())
+        else {
+            return;
+        };
+        if self.role.is_none() {
+            if let Some(role) = delta.get("role").and_then(|r| r.as_str()) {
+                self.role = Some(role.to_string());
+            }
+        }
+        let Some(calls) = delta.get("tool_calls").and_then(|t| t.as_array()) else {
+            return;
+        };
+        for entry in calls {
+            let key = entry.get("index").and_then(|v| v.as_u64()).unwrap_or_else(|| {
+                // No usable wire index: a fresh key from
+                // the top of the u64 range. It is
+                // computed after any earlier push in
+                // this same delta, so two index-less
+                // shards in one delta still get
+                // distinct keys.
+                u64::MAX - self.calls.len() as u64
+            });
+            let slot = match self.calls.iter_mut().find(|c| c.key == key) {
+                Some(slot) => slot,
+                None => {
+                    self.calls.push(AssembledCall {
+                        key,
+                        raw: entry.clone(),
+                        name: String::new(),
+                        arguments: String::new(),
+                    });
+                    self.calls.last_mut().expect("just pushed")
+                }
+            };
+            if let Some(function) = entry.get("function").and_then(|f| f.as_object()) {
+                if let Some(name) = function.get("name").and_then(|v| v.as_str()) {
+                    slot.name.push_str(name);
+                }
+                if let Some(arguments) = function.get("arguments").and_then(|v| v.as_str()) {
+                    slot.arguments.push_str(arguments);
+                }
+            }
+        }
+    }
+
+    /// Build the complete message the provider would
+    /// have sent non-streaming, for `parse_response`.
+    /// Calls stay in arrival order. Each call is its
+    /// verbatim raw object with only the accumulated
+    /// function.name / function.arguments written back
+    /// — a missing or non-string name / arguments is
+    /// left exactly as the provider sent it, so
+    /// `parse_response` rejects it the same way it
+    /// rejects the non-streaming reply (whole-step
+    /// failure for a bad name, invalid proposal for
+    /// bad arguments, missing id, bad index, unknown
+    /// envelope keys, or a spoofed role).
+    fn message(&self, finish_reason: &str) -> Value {
+        let tool_calls: Vec<Value> = self
+            .calls
+            .iter()
+            .map(|slot| {
+                let mut call = slot.raw.clone();
+                if let Some(function) = call.get_mut("function").and_then(|f| f.as_object_mut())
+                {
+                    if !slot.name.is_empty()
+                        || function.get("name").is_some_and(|v| v.is_string())
+                    {
+                        function.insert("name".to_string(), Value::String(slot.name.clone()));
+                    }
+                    if !slot.arguments.is_empty()
+                        || function
+                            .get("arguments")
+                            .is_some_and(|v| v.is_string())
+                    {
+                        function.insert(
+                            "arguments".to_string(),
+                            Value::String(slot.arguments.clone()),
+                        );
+                    }
+                }
+                call
+            })
+            .collect();
+        let mut message = json!({
+            "role": self.role.clone().unwrap_or_else(|| "assistant".to_string()),
+            "content": if self.text.is_empty() {
+                Value::Null
+            } else {
+                Value::String(self.text.clone())
+            },
+        });
+        if !tool_calls.is_empty() {
+            message["tool_calls"] = Value::Array(tool_calls);
+        }
+        json!({"choices": [{"finish_reason": finish_reason, "message": message}]})
     }
 }
 

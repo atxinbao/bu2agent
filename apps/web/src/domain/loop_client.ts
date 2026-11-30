@@ -17,6 +17,7 @@ export interface LoopSnapshot {
   queue_position: number; calls: LoopCall[]; unknown_writes: number[]; unknown_reads: number[];
   late_model_arrivals_ms: number[]; final_digest: ContentDigest | null;
   in_flight: boolean; final_text: string | null;
+  streaming_text: string | null;
   pending_write: { call_id: number; path: string; text: string; args_sha256: string } | null;
   pending_reminder: {
     call_id: number;

@@ -2038,6 +2038,9 @@ function LoopCenter(props: LoopCenterProps) {
       {current.error && <p className="error">结束原因：{current.error}</p>}
       {current.final_text && <pre className="result" aria-label="循环最终说明">{current.final_text}</pre>}
       {terminal && !current.final_text && <p>重启后仅保留审计摘要，最终回答正文不落盘。</p>}
+      {!terminal && current.in_flight && !current.final_text && current.streaming_text && (
+        <pre className="result" aria-label="循环进行中文本">{"正在生成…\n"}{current.streaming_text}</pre>
+      )}
       <h3>调用记录</h3>
       {current.calls.length === 0 && <p>暂无工具提议。</p>}
       <ol className="loop-calls">

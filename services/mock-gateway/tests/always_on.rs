@@ -91,6 +91,81 @@ async fn start_fake_deepseek() -> String {
     format!("http://{addr}")
 }
 
+/// ST-4: the loop model streams now. Serve a reply as
+/// SSE when the request carries `stream: true`, else
+/// the JSON body, unchanged. The drain reads chunks
+/// regardless of content-type, so the plain-String
+/// body keeps the handler type uniform across both
+/// shapes.
+fn serve_reply(request: &Value, reply: Value) -> (StatusCode, String) {
+    if request
+        .get("stream")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        (StatusCode::OK, sse_for_response_value(&reply))
+    } else {
+        (
+            StatusCode::OK,
+            serde_json::to_string(&reply).unwrap(),
+        )
+    }
+}
+
+/// ST-4: a non-streaming reply value served as SSE.
+fn sse_for_response_value(reply: &Value) -> String {
+    let choice = reply
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|c| c.first())
+        .cloned()
+        .unwrap_or(Value::Null);
+    let message = choice.get("message").cloned().unwrap_or(Value::Null);
+    let finish_reason = choice
+        .get("finish_reason")
+        .and_then(|r| r.as_str())
+        .unwrap_or("stop");
+    sse_for_message(&message, finish_reason)
+}
+
+/// ST-4: one model message as an SSE stream — a role
+/// chunk, one content chunk, one shard chunk per tool
+/// call (the call object verbatim), a finish chunk,
+/// then [DONE].
+fn sse_for_message(message: &Value, finish_reason: &str) -> String {
+    let mut out = String::new();
+    if let Some(role) = message.get("role").and_then(|r| r.as_str()) {
+        out.push_str(&format!(
+            "data: {}\n\n",
+            json!({"choices": [{"delta": {"role": role}, "finish_reason": null}]})
+        ));
+    }
+    if let Some(content) = message
+        .get("content")
+        .and_then(|c| c.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        out.push_str(&format!(
+            "data: {}\n\n",
+            json!({"choices": [{"delta": {"content": content}, "finish_reason": null}]})
+        ));
+    }
+    if let Some(calls) = message.get("tool_calls").and_then(|t| t.as_array()) {
+        for call in calls {
+            out.push_str(&format!(
+                "data: {}\n\n",
+                json!({"choices": [{"delta": {"tool_calls": [call]}, "finish_reason": null}]})
+            ));
+        }
+    }
+    out.push_str(&format!(
+        "data: {}\n\n",
+        json!({"choices": [{"delta": {}, "finish_reason": finish_reason}]})
+    ));
+    out.push_str("data: [DONE]\n\n");
+    out
+}
+
 /// AO-4: a recording fake DeepSeek — it stores each
 /// `/chat/completions` body (so D1/D2 can assert what
 /// the gateway actually sent the model) and answers
@@ -99,11 +174,11 @@ async fn start_fake_deepseek() -> String {
 async fn recording_completion(
     State(requests): State<Arc<Mutex<Vec<Value>>>>,
     Json(body): Json<Value>,
-) -> (StatusCode, Json<Value>) {
-    requests.lock().unwrap().push(body);
-    (
-        StatusCode::OK,
-        Json(json!({"choices":[{"message":{"role":"assistant","content":"done","tool_calls":null},"finish_reason":"stop"}]})),
+) -> (StatusCode, String) {
+    requests.lock().unwrap().push(body.clone());
+    serve_reply(
+        &body,
+        json!({"choices":[{"message":{"role":"assistant","content":"done","tool_calls":null},"finish_reason":"stop"}]}),
     )
 }
 
@@ -135,19 +210,17 @@ async fn header_recording_completion(
     State(shared): State<HeaderRecordingFake>,
     headers: HeaderMap,
     Json(body): Json<Value>,
-) -> (StatusCode, Json<Value>) {
+) -> (StatusCode, String) {
     let auth = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("<missing>")
         .to_string();
     shared.auth_headers.lock().unwrap().push(auth);
-    shared.requests.lock().unwrap().push(body);
-    (
-        StatusCode::OK,
-        Json(
-            json!({"choices":[{"message":{"role":"assistant","content":"done","tool_calls":null},"finish_reason":"stop"}]}),
-        ),
+    shared.requests.lock().unwrap().push(body.clone());
+    serve_reply(
+        &body,
+        json!({"choices":[{"message":{"role":"assistant","content":"done","tool_calls":null},"finish_reason":"stop"}]}),
     )
 }
 
@@ -184,14 +257,14 @@ struct ScriptedFake {
 async fn scripted_completion(
     State(shared): State<ScriptedFake>,
     Json(body): Json<Value>,
-) -> (StatusCode, Json<Value>) {
-    shared.requests.lock().unwrap().push(body);
+) -> (StatusCode, String) {
+    shared.requests.lock().unwrap().push(body.clone());
     let mut index = shared.next.lock().unwrap();
     let reply = shared.replies.get(*index).cloned().unwrap_or_else(|| {
         json!({"choices":[{"message":{"role":"assistant","content":"done","tool_calls":null},"finish_reason":"stop"}]})
     });
     *index += 1;
-    (StatusCode::OK, Json(reply))
+    serve_reply(&body, reply)
 }
 
 async fn start_scripted_deepseek(replies: Vec<Value>) -> (String, Arc<Mutex<Vec<Value>>>) {

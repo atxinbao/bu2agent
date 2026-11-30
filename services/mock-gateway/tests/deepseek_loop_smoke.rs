@@ -43,6 +43,10 @@ async fn completion(
     Json(body): Json<Value>,
 ) -> (StatusCode, String) {
     assert_eq!(headers["authorization"], "Bearer fake-loop-key");
+    let streaming = body
+        .get("stream")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     p.requests.lock().unwrap().push(body);
     let reply = p
         .responses
@@ -51,7 +55,71 @@ async fn completion(
         .pop_front()
         .expect("unexpected retry/model request");
     tokio::time::sleep(reply.delay).await;
-    (StatusCode::from_u16(reply.status).unwrap(), reply.body)
+    if streaming {
+        // ST-4: the loop model streams now; serve the
+        // queued message as SSE (same message, same
+        // finish_reason — only the wire shape changes).
+        (StatusCode::from_u16(reply.status).unwrap(), sse_for_response(&reply.body))
+    } else {
+        (StatusCode::from_u16(reply.status).unwrap(), reply.body)
+    }
+}
+
+/// ST-4: a queued non-streaming response served as SSE.
+fn sse_for_response(body: &str) -> String {
+    let value: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let choice = value
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|c| c.first())
+        .cloned()
+        .unwrap_or(Value::Null);
+    let message = choice.get("message").cloned().unwrap_or(Value::Null);
+    let finish_reason = choice
+        .get("finish_reason")
+        .and_then(|r| r.as_str())
+        .unwrap_or("stop");
+    sse_for_message(&message, finish_reason)
+}
+
+/// ST-4: one model message as an SSE stream — a role
+/// chunk, one content chunk, one shard chunk per tool
+/// call (the call object verbatim — a bad index, an
+/// unknown envelope key, or a missing id survives the
+/// trip, so the loop must reject it exactly like the
+/// non-streaming reply), a finish chunk, then [DONE].
+fn sse_for_message(message: &Value, finish_reason: &str) -> String {
+    let mut out = String::new();
+    if let Some(role) = message.get("role").and_then(|r| r.as_str()) {
+        out.push_str(&format!(
+            "data: {}\n\n",
+            json!({"choices": [{"delta": {"role": role}, "finish_reason": null}]})
+        ));
+    }
+    if let Some(content) = message
+        .get("content")
+        .and_then(|c| c.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        out.push_str(&format!(
+            "data: {}\n\n",
+            json!({"choices": [{"delta": {"content": content}, "finish_reason": null}]})
+        ));
+    }
+    if let Some(calls) = message.get("tool_calls").and_then(|t| t.as_array()) {
+        for call in calls {
+            out.push_str(&format!(
+                "data: {}\n\n",
+                json!({"choices": [{"delta": {"tool_calls": [call]}, "finish_reason": null}]})
+            ));
+        }
+    }
+    out.push_str(&format!(
+        "data: {}\n\n",
+        json!({"choices": [{"delta": {}, "finish_reason": finish_reason}]})
+    ));
+    out.push_str("data: [DONE]\n\n");
+    out
 }
 
 #[derive(Clone, Default)]
@@ -393,7 +461,10 @@ async fn multi_call_ids_history_schema_and_bound_write_roundtrip() {
     assert_eq!(requests.len(), 3);
     let first = &requests[0];
     assert_eq!(first["model"], "fake-model-override");
-    assert_eq!(first["stream"], false);
+    // ST-4: the loop request streams now (the batch's
+    // unconditional swap); the chat request below
+    // still carries stream: false.
+    assert_eq!(first["stream"], true);
     assert_eq!(first["thinking"]["type"], "disabled");
     assert_eq!(first["messages"][0]["role"], "system");
     assert_eq!(first["messages"][1]["role"], "user");

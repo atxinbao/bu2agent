@@ -532,12 +532,23 @@ async fn start_fake_loop_model(
         &json!({"choices": [{"message": {"role": "assistant", "content": text}, "finish_reason": "stop"}]}),
     )
     .unwrap();
+    // ST-4: the same reply as SSE, for requests that
+    // carry `stream: true` (the loop model streams
+    // now); the role chunk keeps the assembled
+    // message's role faithful.
+    let sse_body = format!(
+        "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"choices": [{"delta": {"role": "assistant"}, "finish_reason": null}]}),
+        json!({"choices": [{"delta": {"content": text}, "finish_reason": null}]}),
+        json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
+    );
     let handle = tokio::spawn(async move {
         loop {
             let Ok((mut socket, _)) = listener.accept().await else {
                 continue;
             };
             let body = body.clone();
+            let sse_body = sse_body.clone();
             tokio::spawn(async move {
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 4096];
@@ -582,8 +593,24 @@ async fn start_fake_loop_model(
                     }
                     buf.extend_from_slice(&chunk[..n]);
                 }
+                // ST-4: serve the SSE shape when the
+                // request streams (same message, same
+                // finish_reason — only the wire shape
+                // changes); the JSON body otherwise.
+                let request: Value =
+                    serde_json::from_slice(&buf[header_end..header_end + content_length])
+                        .unwrap_or(Value::Null);
+                let (content_type, body) = if request
+                    .get("stream")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    ("text/event-stream", sse_body)
+                } else {
+                    ("application/json", body)
+                };
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
                     body
                 );

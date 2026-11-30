@@ -64,6 +64,61 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
+/// ST-4: a queued non-streaming response served as SSE.
+fn sse_for_response(body: &str) -> String {
+    let value: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let choice = value
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|c| c.first())
+        .cloned()
+        .unwrap_or(Value::Null);
+    let message = choice.get("message").cloned().unwrap_or(Value::Null);
+    let finish_reason = choice
+        .get("finish_reason")
+        .and_then(|r| r.as_str())
+        .unwrap_or("stop");
+    sse_for_message(&message, finish_reason)
+}
+
+/// ST-4: one model message as an SSE stream — a role
+/// chunk, one content chunk, one shard chunk per tool
+/// call (the call object verbatim), a finish chunk,
+/// then [DONE].
+fn sse_for_message(message: &Value, finish_reason: &str) -> String {
+    let mut out = String::new();
+    if let Some(role) = message.get("role").and_then(|r| r.as_str()) {
+        out.push_str(&format!(
+            "data: {}\n\n",
+            json!({"choices": [{"delta": {"role": role}, "finish_reason": null}]})
+        ));
+    }
+    if let Some(content) = message
+        .get("content")
+        .and_then(|c| c.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        out.push_str(&format!(
+            "data: {}\n\n",
+            json!({"choices": [{"delta": {"content": content}, "finish_reason": null}]})
+        ));
+    }
+    if let Some(calls) = message.get("tool_calls").and_then(|t| t.as_array()) {
+        for call in calls {
+            out.push_str(&format!(
+                "data: {}\n\n",
+                json!({"choices": [{"delta": {"tool_calls": [call]}, "finish_reason": null}]})
+            ));
+        }
+    }
+    out.push_str(&format!(
+        "data: {}\n\n",
+        json!({"choices": [{"delta": {}, "finish_reason": finish_reason}]})
+    ));
+    out.push_str("data: [DONE]\n\n");
+    out
+}
+
 /// A re-armable gate: after `arm`, the next request
 /// the fake handles blocks until `release`. Later
 /// requests are answered at once. The wait is async
@@ -238,8 +293,22 @@ async fn start_fake_deepseek_canned(
                     ),
                 }
             };
+            // ST-4: the loop model streams now; serve the
+            // same message as SSE when the request
+            // carries `stream: true` (the chat funnels
+            // still send JSON, so they keep the JSON
+            // body).
+            let (content_type, body) = if request
+                .get("stream")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                ("text/event-stream", sse_for_response(&body))
+            } else {
+                ("application/json", body)
+            };
             let response = format!(
-                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
                 body
             );

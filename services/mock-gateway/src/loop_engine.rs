@@ -189,6 +189,11 @@ pub struct LoopView {
     pub remaining_ms: u64,
     /// 最终回答只在当前进程内可用；重启后保留摘要和结构化未知项。
     pub final_text: Option<String>,
+    /// ST-4: 当前模型回合已流到的累计文本，只在
+    /// 回合进行中可用；结算（最终、提议、失败、
+    /// 超时、取消）时清掉，`final_text` 接管。内存
+    /// 态，与 `final_text` 同，不进入 LoopRecord 或 JSONL。
+    pub streaming_text: Option<String>,
     /// 仅待审批时展示内存中的拟写全文；不进入 LoopRecord 或 JSONL。
     pub pending_write: Option<PendingWrite>,
     /// 仅提醒事项审批时由服务端填充的内存视图，不进入 LoopRecord 或 JSONL。
@@ -317,6 +322,19 @@ pub enum ModelError {
     Denied(String),
 }
 
+/// ST-4: progress sink for a streaming model round.
+/// Called with the full accumulated text so far
+/// (idempotent overwrite), not deltas — a late or
+/// repeated call can never reorder the text.
+pub type ProgressSink = Arc<dyn Fn(String) + Send + Sync>;
+
+/// ST-4: shared cancel flag for an in-flight model
+/// stream (Q-ST4-02 (a)). `cancel()` sets it; the
+/// stream drain checks it per event and aborts the
+/// provider request, so a cancelled loop no longer
+/// leaves a late model arrival behind.
+pub type StreamCancel = Arc<AtomicBool>;
+
 pub trait LoopModel: Send + Sync {
     fn name(&self) -> &str;
     fn complete(
@@ -355,6 +373,43 @@ pub trait LoopModel: Send + Sync {
         timeout: Duration,
     ) -> BackendFuture<Result<ModelReply, ModelError>> {
         self.complete_with_rules(rules, messages, timeout)
+    }
+
+    /// ST-4: streaming version of `complete_with_rules`.
+    /// The model reads the reply as a stream, reporting
+    /// the accumulated text through `progress` as it
+    /// arrives, and returns the same complete
+    /// `ModelReply` a non-streaming call would — tool
+    /// calls are only decided on the assembled complete
+    /// message, never incrementally. The default
+    /// ignores progress/cancel and delegates to
+    /// `complete_with_rules`, so scripted/fake models
+    /// are unaffected.
+    fn complete_with_progress(
+        &self,
+        rules: Option<Vec<crate::policy_store::NetworkRule>>,
+        messages: Vec<Message>,
+        timeout: Duration,
+        _progress: ProgressSink,
+        _cancel: StreamCancel,
+    ) -> BackendFuture<Result<ModelReply, ModelError>> {
+        self.complete_with_rules(rules, messages, timeout)
+    }
+
+    /// ST-4: streaming version of
+    /// `complete_with_rules_research`. The default
+    /// delegates to `complete_with_rules_research`
+    /// (mirroring the non-streaming chain), so
+    /// scripted/fake models are unaffected.
+    fn complete_with_progress_research(
+        &self,
+        rules: Option<Vec<crate::policy_store::NetworkRule>>,
+        messages: Vec<Message>,
+        timeout: Duration,
+        _progress: ProgressSink,
+        _cancel: StreamCancel,
+    ) -> BackendFuture<Result<ModelReply, ModelError>> {
+        self.complete_with_rules_research(rules, messages, timeout)
     }
 }
 
@@ -421,6 +476,14 @@ struct LiveLoop {
     arguments: Vec<Option<BTreeMap<String, String>>>,
     results: Vec<Option<ToolMessage>>,
     final_text: Option<String>,
+    /// ST-4: 当前模型回合已流到的累计文本（内存
+    /// 态，见 `LoopView::streaming_text`）；`view()`
+    /// 读它，`complete_work` / `cancel()` 清它。
+    streaming_text: Option<String>,
+    /// ST-4: 取消标志（Q-ST4-02 (a)）。`cancel()`
+    /// 置位；在途流的 drain 每事件检查，置位即
+    /// 中断供应商请求。内存态。
+    stream_cancel: StreamCancel,
     active: Option<(Instant, Duration)>,
     /// ORC-4 (Q-R4-06): per-loop model override
     /// (planner_model slot for research loops); None
@@ -483,6 +546,7 @@ impl LiveLoop {
             record,
             in_flight: self.active.is_some(),
             final_text: self.final_text.clone(),
+            streaming_text: self.streaming_text.clone(),
             pending_write: if self.record.status == LoopStatus::AwaitingApproval {
                 let i = self.record.queue_position;
                 self.arguments
@@ -1198,6 +1262,8 @@ impl LoopEngine {
                     arguments: vec![],
                     results: vec![],
                     final_text: None,
+                    streaming_text: None,
+                    stream_cancel: Arc::new(AtomicBool::new(false)),
                     active: None,
                     model_override: None,
                     closing_retried: false,
@@ -1340,6 +1406,8 @@ impl LoopEngine {
             arguments: vec![],
             results: vec![],
             final_text: None,
+            streaming_text: None,
+            stream_cancel: Arc::new(AtomicBool::new(false)),
             active: None,
             model_override,
             closing_retried: false,
@@ -1381,6 +1449,13 @@ impl LoopEngine {
             .get_mut(id)
             .ok_or(LoopError(404, "unknown_loop"))?;
         if !live.record.status.terminal() {
+            // ST-4 (Q-ST4-02 (a)): set the stream cancel
+            // flag first so the in-flight drain aborts the
+            // provider request instead of running it out
+            // and archiving a late arrival; the in-flight
+            // text is gone with the round.
+            live.stream_cancel.store(true, Ordering::SeqCst);
+            live.streaming_text = None;
             live.finish(LoopStatus::Cancelled, None);
             self.save(live)?;
         }
@@ -1769,7 +1844,14 @@ impl LoopEngine {
                 // model when unset (R4-J4); a loop with
                 // neither cannot have started (start
                 // returns 503), so the expect holds.
-                let (model, research) = {
+                // ST-4: the progress sink writes the round's
+                // accumulated text into the loop's memory-only
+                // `streaming_text`. A late drain (after the
+                // round settled) finds a terminal status and
+                // writes nothing, so no stale progress can
+                // reappear on a finished loop.
+                let engine = Arc::clone(&self);
+                let (model, research, progress, cancel) = {
                     let state = self.state.lock().unwrap();
                     match state.loops.get(&id) {
                         Some(live) => (
@@ -1778,10 +1860,25 @@ impl LoopEngine {
                                 .or_else(|| self.model.clone())
                                 .expect("configured model"),
                             live.record.kind == "research",
+                            {
+                                let engine = Arc::clone(&engine);
+                                let loop_id = id.clone();
+                                Arc::new(move |text: String| {
+                                    let mut state = engine.state.lock().unwrap();
+                                    if let Some(live) = state.loops.get_mut(&loop_id) {
+                                        if !live.record.status.terminal() {
+                                            live.streaming_text = Some(text);
+                                        }
+                                    }
+                                }) as ProgressSink
+                            },
+                            live.stream_cancel.clone(),
                         ),
                         None => (
                             self.model.clone().expect("configured model"),
                             false,
+                            Arc::new(|_| {}) as ProgressSink,
+                            Arc::new(AtomicBool::new(false)),
                         ),
                     }
                 };
@@ -1799,10 +1896,16 @@ impl LoopEngine {
                 tokio::spawn(async move {
                     let reply = if research {
                         model
-                            .complete_with_rules_research(frozen_rules, messages, limit)
+                            .complete_with_progress_research(
+                                frozen_rules, messages, limit, progress, cancel,
+                            )
                             .await
                     } else {
-                        model.complete_with_rules(frozen_rules, messages, limit).await
+                        model
+                            .complete_with_progress(
+                                frozen_rules, messages, limit, progress, cancel,
+                            )
+                            .await
                     };
                     WorkResult::Model(reply)
                 })
@@ -1859,6 +1962,12 @@ impl LoopEngine {
                 .saturating_add(millis(start.elapsed().min(limit)))
                 .min(live.record.budget_ms);
         }
+        // ST-4: a round's progress text lives only while
+        // the round is in flight. Any settle — final,
+        // calls, error, timeout, terminal — clears it;
+        // the Final arm's `final_text` (or the Calls
+        // arm's history entry) takes over from here.
+        live.streaming_text = None;
         if live.record.status.terminal() {
             if timeout {
                 // 到达等待截止不等于结果已到达；真正的迟到时间由归档任务记录。
