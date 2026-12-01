@@ -182,7 +182,9 @@ export class SessionClient implements SessionGateway {
     const record = await this.request<ServerSessionRecord>("/sessions/send", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ session_id: sessionId, text }),
+      // ST-5 (S-10): the gateway streams by default, so the
+      // non-streaming send pins `stream: false` explicitly.
+      body: JSON.stringify({ session_id: sessionId, text, stream: false }),
     });
     return toRecord(record);
   }

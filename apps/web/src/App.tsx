@@ -560,13 +560,15 @@ export function App() {
     setError(null);
     turnCounter.current += 1;
     const n = turnCounter.current;
+    const streamId = `stream-${Date.now()}-${n}`;
+    const turnId = `turn-${Date.now()}-${n}`;
     try {
       // The input is deliberately uncontrolled: a controlled
       // React input can fight IME composition (see the
       // framework decision notes). The value is read once here.
       const result = await runTurn(gateway, chatRef.current, {
-        streamId: `stream-${Date.now()}-${n}`,
-        turnId: `turn-${Date.now()}-${n}`,
+        streamId,
+        turnId,
         text,
       });
       chatRef.current = result.state;
@@ -575,6 +577,18 @@ export function App() {
       // Domain clients surface only the HTTP status, never the
       // response body, so this message is safe to display.
       setError(err instanceof Error ? err.message : typeof err === "string" ? err : "send failed");
+      // ST-5: a failed send must not lose the user's text.
+      // runTurn only commits state on success, so the failed
+      // user message is appended here and stays visible in
+      // the list next to the error.
+      const failed = {
+        ...chatRef.current,
+        messages: [...chatRef.current.messages, { turnId, role: "user" as const, text }],
+        activeTurnId: turnId,
+        activeTurnState: "failed" as const,
+      };
+      chatRef.current = failed;
+      setChat(failed);
     } finally {
       setBusy(false);
     }

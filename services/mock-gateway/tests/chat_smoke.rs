@@ -76,7 +76,7 @@ async fn chat_records_flow_and_restart() {
     assert_eq!(status, 200);
     let thread = created["session_id"].as_str().expect("session id").to_string();
     for text in ["hello", "world"] {
-        let body = serde_json::json!({ "session_id": thread, "text": text }).to_string();
+        let body = serde_json::json!({ "session_id": thread, "text": text, "stream": false }).to_string();
         let (status, _) = call(addr, "POST", "/sessions/send", &body).await;
         assert_eq!(status, 200);
     }

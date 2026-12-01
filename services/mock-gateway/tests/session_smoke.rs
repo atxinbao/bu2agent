@@ -71,7 +71,7 @@ async fn session_create_list_get_send_delete_roundtrip() {
     assert_eq!(created["deleted"], false);
     assert_eq!(created["turns"].as_array().unwrap().len(), 0);
 
-    let (status, body) = post(addr, "/sessions/send", r#"{"session_id":"session-1","text":"hello session"}"#).await;
+    let (status, body) = post(addr, "/sessions/send", r#"{"session_id":"session-1","text":"hello session","stream":false}"#).await;
     assert!(status.contains("200"), "send status: {status} body: {body}");
     let sent = value(&body);
     assert_eq!(sent["title"], "hello session");
@@ -96,7 +96,7 @@ async fn session_create_list_get_send_delete_roundtrip() {
 
     let (status, _) = get(addr, "/sessions/get?session_id=session-1").await;
     assert!(status.contains("404"), "deleted get status: {status}");
-    let (status, _) = post(addr, "/sessions/send", r#"{"session_id":"session-1","text":"again"}"#).await;
+    let (status, _) = post(addr, "/sessions/send", r#"{"session_id":"session-1","text":"again","stream":false}"#).await;
     assert!(status.contains("404"), "deleted send status: {status}");
     let (status, body) = get(addr, "/sessions/list").await;
     assert!(status.contains("200"), "list after delete status: {status}");
@@ -112,7 +112,7 @@ async fn session_send_validation_and_isolation() {
     let state = AppState::with_files_root_and_approvals(files_root.clone(), None);
     let (addr, server) = start_server(state).await;
 
-    let (status, _) = post(addr, "/sessions/send", r#"{"session_id":"session-9","text":"hi"}"#).await;
+    let (status, _) = post(addr, "/sessions/send", r#"{"session_id":"session-9","text":"hi","stream":false}"#).await;
     assert!(status.contains("404"), "unknown send status: {status}");
     let (status, _) = get(addr, "/sessions/get?session_id=session-9").await;
     assert!(status.contains("404"), "unknown get status: {status}");
@@ -121,11 +121,11 @@ async fn session_send_validation_and_isolation() {
 
     let (_, body) = post(addr, "/sessions/create", r#"{}"#).await;
     assert_eq!(value(&body)["session_id"], "session-1");
-    let (status, _) = post(addr, "/sessions/send", r#"{"session_id":"session-1","text":"   "}"#).await;
+    let (status, _) = post(addr, "/sessions/send", r#"{"session_id":"session-1","text":"   ","stream":false}"#).await;
     assert!(status.contains("400"), "empty send status: {status}");
     let big = "x".repeat(65 * 1024);
     let (status, _) =
-        post(addr, "/sessions/send", &format!("{{\"session_id\":\"session-1\",\"text\":\"{big}\"}}")).await;
+        post(addr, "/sessions/send", &format!("{{\"session_id\":\"session-1\",\"text\":\"{big}\",\"stream\":false}}")).await;
     assert!(status.contains("400"), "oversized send status: {status}");
     let (status, body) = get(addr, "/sessions/get?session_id=session-1").await;
     assert!(status.contains("200"), "get after rejected sends status: {status}");
@@ -133,7 +133,7 @@ async fn session_send_validation_and_isolation() {
 
     let (_, body) = post(addr, "/sessions/create", r#"{}"#).await;
     assert_eq!(value(&body)["session_id"], "session-2");
-    let (_, _) = post(addr, "/sessions/send", r#"{"session_id":"session-1","text":"first only"}"#).await;
+    let (_, _) = post(addr, "/sessions/send", r#"{"session_id":"session-1","text":"first only","stream":false}"#).await;
     let (status, body) = get(addr, "/sessions/get?session_id=session-2").await;
     assert!(status.contains("200"), "second get status: {status}");
     assert_eq!(value(&body)["turns"].as_array().unwrap().len(), 0);
@@ -151,7 +151,7 @@ async fn session_persistence_across_restart() {
         .with_sessions_path(sessions_path.clone());
     let (addr, server) = start_server(state).await;
     let (_, _) = post(addr, "/sessions/create", r#"{}"#).await;
-    let (_, _) = post(addr, "/sessions/send", r#"{"session_id":"session-1","text":"keep me"}"#).await;
+    let (_, _) = post(addr, "/sessions/send", r#"{"session_id":"session-1","text":"keep me","stream":false}"#).await;
     let (_, _) = post(addr, "/sessions/create", r#"{}"#).await;
     let (_, _) = post(addr, "/sessions/delete", r#"{"session_id":"session-2"}"#).await;
     server.abort();

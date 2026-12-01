@@ -901,6 +901,11 @@ export function WorkbenchView(props: WorkbenchViewProps) {
       const sub = await streams.subscribe(sessionId);
       let cursor = sub.cursor;
       let terminal = false;
+      // ST-5 (补-2): whether the user cancelled this send.
+      // A cancelled stream always settles with a cancelled
+      // turn, so "no new turn + not cancelled" below means
+      // the stream failed silently (zero-text failure).
+      let cancelledByUser = false;
       while (!terminal && selectionToken.current === token) {
         let page;
         try {
@@ -914,6 +919,7 @@ export function WorkbenchView(props: WorkbenchViewProps) {
         }
         cursor = page.cursor;
         if (page.cancelled) {
+          cancelledByUser = true;
           terminal = true;
           break;
         }
@@ -947,7 +953,28 @@ export function WorkbenchView(props: WorkbenchViewProps) {
       }
       if (selectionToken.current !== token) return;
       setStreamingText(null);
-      setSessionDetail(await sessions.get(sessionId));
+      const settled = await sessions.get(sessionId);
+      setSessionDetail(settled);
+      // ST-5 (补-2): a zero-text stream failure settles
+      // with no new assistant turn (Q-ST2-02) and no
+      // "· 已失败" marker to hang on — surface a visible
+      // error instead. A user cancel always settles with
+      // a cancelled turn (or a cancelled subscription),
+      // so no-turn + not-cancelled means failure.
+      const hasNewAssistant = settled.turns.some(
+        (turn) => turn.role === "assistant" && turn.createdMs >= sentAt - 1000,
+      );
+      const wasCancel =
+        cancelledByUser ||
+        settled.turns.some(
+          (turn) =>
+            turn.role === "assistant" &&
+            turn.createdMs >= sentAt - 1000 &&
+            turn.finishReason === "cancelled",
+        );
+      if (!hasNewAssistant && !wasCancel) {
+        setDetailError("流式回复失败，未收到回复内容。");
+      }
       await refreshList();
       await refreshUnread();
     } catch (e) {
@@ -1427,7 +1454,7 @@ export function WorkbenchView(props: WorkbenchViewProps) {
                   ))}
                 </div>
               )}
-              <p className="note">流事件是记录重放，不是实时 token 流。</p>
+              <p className="note">在途增量实时流入，结算后以记录重放。</p>
               <div className="row">
                 <button type="button" onClick={() => void subscribeStream()} disabled={streamBusy}>
                   订阅流事件
@@ -1500,6 +1527,9 @@ export function WorkbenchView(props: WorkbenchViewProps) {
                 />
                 <button type="button" onClick={() => void sendSession()} disabled={sending || !composer.trim()}>
                   {sending ? "发送中…" : "发送"}
+                </button>
+                <button type="button" onClick={() => void cancelStream()} disabled={!sending}>
+                  取消
                 </button>
               </div>
               <div className="row">
@@ -2034,7 +2064,7 @@ function LoopCenter(props: LoopCenterProps) {
       )}
       {!!current.unknown_reads.length && <p>未确认读取：{current.unknown_reads.map((i) => `#${i}`).join("、")}。</p>}
       {current.status === "interrupted" && <p>网关重启已中断该循环。只能查看记录，请新建任务；旧审批不能复用。</p>}
-      {current.status === "cancelled" && <p>已取消后续推进；已在途的操作可能仍有结果，请查询迟到记录。取消不撤回已经提交的写入。</p>}
+      {current.status === "cancelled" && <p>已取消后续推进；在途流式请求已中断。取消不撤回已经提交的写入。</p>}
       {current.error && <p className="error">结束原因：{current.error}</p>}
       {current.final_text && <pre className="result" aria-label="循环最终说明">{current.final_text}</pre>}
       {terminal && !current.final_text && <p>重启后仅保留审计摘要，最终回答正文不落盘。</p>}

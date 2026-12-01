@@ -835,8 +835,10 @@ pub(crate) struct SessionGetQuery {
 pub(crate) struct SessionSendDto {
     session_id: String,
     text: String,
-    /// ST-2 (S-10): opt-in streaming. Absent or false is
-    /// the non-streaming path, byte for byte.
+    /// ST-2 (S-10): streaming by default since ST-5.
+    /// Absent means streaming (202 + stream_id, or the
+    /// 200 echo when no key is configured); explicit
+    /// false is the non-streaming path, byte for byte.
     stream: Option<bool>,
 }
 
@@ -943,7 +945,7 @@ pub(crate) async fn sessions_send(
     if text.len() > MAX_INPUT_BYTES {
         return bad_request("message too large");
     }
-    let want_stream = req.stream.unwrap_or(false);
+    let want_stream = req.stream.unwrap_or(true);
     // Record the user turn first, then release the lock for the
     // model call: holding a std mutex across a 30 s await would
     // stall every other session request. The single-flight

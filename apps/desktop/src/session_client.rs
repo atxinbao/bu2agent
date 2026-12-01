@@ -61,6 +61,9 @@ struct SessionCreateRequest {
 struct SessionSendRequest {
     session_id: String,
     text: String,
+    /// ST-5 (S-10): the gateway streams by default, so the
+    /// non-streaming send pins `stream: false` explicitly.
+    stream: bool,
 }
 
 /// ST-2: the outcome of a streaming send. Either the
@@ -134,6 +137,7 @@ impl SessionClient {
         let body = serde_json::to_string(&SessionSendRequest {
             session_id: session_id.to_string(),
             text: text.to_string(),
+            stream: false,
         })
         .map_err(|_| transport_error("cannot encode session send request"))?;
         self.http.post_json("/sessions/send", &body)

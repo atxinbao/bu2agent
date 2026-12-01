@@ -100,7 +100,7 @@ async fn model_chat_send_via_fake_deepseek() {
     let session_id = created["session_id"].as_str().expect("session_id").to_string();
 
     let send_body = format!(
-        r#"{{"session_id":"{session_id}","text":"hello"}}"#
+        r#"{{"session_id":"{session_id}","text":"hello","stream":false}}"#
     );
     let status = post_status(addr, &send_body).await;
     assert_eq!(status, 200);

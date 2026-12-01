@@ -598,7 +598,9 @@ async fn st4_streamed_text_matches_nonstreaming_control() {
     let record = h
         .ok(
             "/sessions/send",
-            json!({"session_id": session, "text": "hello"}),
+            // ST-5 (S-10): the default is streaming now; the
+            // control is the explicitly non-streaming path.
+            json!({"session_id": session, "text": "hello", "stream": false}),
         )
         .await;
     let turns = record["turns"].as_array().unwrap();

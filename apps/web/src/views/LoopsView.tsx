@@ -227,7 +227,7 @@ export function LoopsView({
       {!!current.unknown_writes.length && <p className="error">未确认写入：{current.unknown_writes.map(i => `#${i}`).join("、")}。不要重试相同写入；读取只提供观测，不消除未知状态。</p>}
       {!!current.unknown_reads.length && <p>未确认读取：{current.unknown_reads.map(i => `#${i}`).join("、")}。</p>}
       {current.status === "interrupted" && <p>网关重启已中断该循环。只能查看记录，请新建任务；旧审批不能复用。</p>}
-      {current.status === "cancelled" && <p>已取消后续推进；已在途的操作可能仍有结果，请查询迟到记录。取消不撤回已经提交的写入。</p>}
+      {current.status === "cancelled" && <p>已取消后续推进；在途流式请求已中断。取消不撤回已经提交的写入。</p>}
       {current.error && <p className="error">结束原因：{current.error}</p>}
       {current.final_text && <pre className="result" aria-label="循环最终说明">{current.final_text}</pre>}
       {!terminal && current.in_flight && !current.final_text && current.streaming_text && (
