@@ -119,19 +119,6 @@ export function applyStreamRecord(
   return { state: next, applied: true };
 }
 
-/** Mark a stream cancelled: its later records will be dropped. */
-export function cancelTurn(state: ChatState, streamId: string): ChatState {
-  if (state.cancelledStreamIds.includes(streamId)) {
-    return state;
-  }
-  return {
-    ...state,
-    cancelledStreamIds: [...state.cancelledStreamIds, streamId],
-    activeTurnState:
-      state.activeTurnState === "streaming" ? "cancelled" : state.activeTurnState,
-  };
-}
-
 /**
  * Run one turn through the gateway: start, apply, fold into the
  * Store. Returns the new state and the assembled assistant text

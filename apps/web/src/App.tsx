@@ -1,11 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState } from "react";
 import {
-  initialChatState,
-  runTurn,
-  type ChatState,
-} from "./domain/chat";
-import {
   GatewayChatClient,
   type ChatGateway,
 } from "./domain/gateway_client";
@@ -244,12 +239,14 @@ interface Clients {
   engineering: EngineeringGateway;
 }
 
-type Tab = "workbench" | "chat" | "files" | "agent" | "connectors" | "tasks" | "goals" | "sources" | "memories" | "devices" | "reminders" | "loops" | "timers" | "peers" | "spaces" | "feed" | "mail" | "messages" | "contacts" | "location" | "calendar" | "notes" | "engineering" | "patches" | "settings";
+type Tab = "workbench" | "files" | "agent" | "connectors" | "tasks" | "goals" | "sources" | "memories" | "devices" | "reminders" | "loops" | "timers" | "peers" | "spaces" | "feed" | "mail" | "messages" | "contacts" | "location" | "calendar" | "notes" | "engineering" | "patches" | "settings";
 
 // Visible navigation: the workbench (sessions) is the only
 // chat entry and the default view (R1, 2026-10-28). The legacy
-// Chat tab is not listed here; its code and the /chat/* gateway
-// interface stay as a compatibility layer only.
+// Chat tab was removed 2026-12-02; its code is gone. The /chat/*
+// gateway interface stays: /chat/subscribe and /chat/stream-events
+// back the sessions UI, and /chat/stream/* backs TasksView draft
+// generation through the same ChatGateway.
 const TABS: { id: Tab; label: string }[] = [
   { id: "workbench", label: "工作台" },
   { id: "files", label: "Files" },
@@ -279,7 +276,6 @@ const TABS: { id: Tab; label: string }[] = [
 
 export function App() {
   const [tab, setTab] = useState<Tab>("workbench");
-  const [chat, setChat] = useState<ChatState>(initialChatState);
   const [gatewayOk, setGatewayOk] = useState<boolean | null>(null);
   const [gatewayStatus, setGatewayStatus] = useState<GatewayStatus | null>(null);
   const [isInvoke, setIsInvoke] = useState(false);
@@ -298,13 +294,7 @@ export function App() {
   const [defaultDir, setDefaultDir] = useState<string | null>(null);
   const [defaultDirValid, setDefaultDirValid] = useState(true);
   const [clients, setClients] = useState<Clients | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const chatRef = useRef(chat);
-  chatRef.current = chat;
   const clientsRef = useRef<Clients | null>(null);
-  const inputRef = useRef<HTMLInputElement>(null);
-  const turnCounter = useRef(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -433,15 +423,6 @@ export function App() {
       if (!cancelled) {
         setGatewayOk(ok);
       }
-      try {
-        const messages = await selected.chat.history();
-        if (!cancelled) {
-          setChat((prev) => ({ ...prev, messages }));
-        }
-      } catch {
-        // History is best-effort at startup; the error line
-        // below the composer reports gateway failures on send.
-      }
     })();
     return () => {
       cancelled = true;
@@ -545,55 +526,6 @@ export function App() {
     }
   }
 
-  async function send() {
-    const input = inputRef.current;
-    const gateway = clientsRef.current?.chat ?? null;
-    if (!input || busy || gateway === null) {
-      return;
-    }
-    const text = input.value.trim();
-    if (text === "") {
-      return;
-    }
-    input.value = "";
-    setBusy(true);
-    setError(null);
-    turnCounter.current += 1;
-    const n = turnCounter.current;
-    const streamId = `stream-${Date.now()}-${n}`;
-    const turnId = `turn-${Date.now()}-${n}`;
-    try {
-      // The input is deliberately uncontrolled: a controlled
-      // React input can fight IME composition (see the
-      // framework decision notes). The value is read once here.
-      const result = await runTurn(gateway, chatRef.current, {
-        streamId,
-        turnId,
-        text,
-      });
-      chatRef.current = result.state;
-      setChat(result.state);
-    } catch (err) {
-      // Domain clients surface only the HTTP status, never the
-      // response body, so this message is safe to display.
-      setError(err instanceof Error ? err.message : typeof err === "string" ? err : "send failed");
-      // ST-5: a failed send must not lose the user's text.
-      // runTurn only commits state on success, so the failed
-      // user message is appended here and stays visible in
-      // the list next to the error.
-      const failed = {
-        ...chatRef.current,
-        messages: [...chatRef.current.messages, { turnId, role: "user" as const, text }],
-        activeTurnId: turnId,
-        activeTurnState: "failed" as const,
-      };
-      chatRef.current = failed;
-      setChat(failed);
-    } finally {
-      setBusy(false);
-    }
-  }
-
   return (
     <div className="app">
       <header className="app-header">
@@ -641,42 +573,6 @@ export function App() {
           </button>
         ))}
       </nav>
-      {tab === "chat" && (
-        <>
-          <main className="messages">
-            {chat.messages.length === 0 && (
-              <p className="empty">No messages yet. Send one below.</p>
-            )}
-            {chat.messages.map((message) => (
-              <div key={message.turnId + message.role} className={`message ${message.role}`}>
-                <div className="role">{message.role === "user" ? "You" : "Assistant"}</div>
-                <div className="text">{message.text}</div>
-              </div>
-            ))}
-            {chat.activeTurnState === "streaming" && <p className="empty">Streaming…</p>}
-          </main>
-          <footer className="composer">
-            <input
-              ref={inputRef}
-              type="text"
-              placeholder="Type a message…"
-              disabled={busy || transport === null}
-              onKeyDown={(event) => {
-                if (event.key === "Enter") {
-                  void send();
-                }
-              }}
-            />
-            <button type="button" onClick={() => void send()} disabled={busy || transport === null}>
-              {busy ? "Sending…" : "Send"}
-            </button>
-          </footer>
-          {error !== null && <p className="error">{error}</p>}
-          <p className="note">
-            当前聊天在回复完成后一次显示全部内容。每次提问独立处理，不携带前文。
-          </p>
-        </>
-      )}
       {tab === "workbench" &&
         (clients === null ? (
           <p className="empty">Choosing transport…</p>
