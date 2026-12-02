@@ -1,0 +1,308 @@
+//! NS-1 tests (plan §2, N1–N4): the sweeper tick
+//! observes the files root — no subscription needed.
+//!
+//! The step under test is `AppState::observe_files_root_once`
+//! (the same function the 10 s sweeper tick calls after
+//! Outbox delivery). Tests drive it directly — no
+//! wall-clock waits for 10 s ticks, and no sweeper is
+//! spawned (integration tests serve with `axum::serve`,
+//! not `serve()`). No loops are started, so the model
+//! never gets a call.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use mock_gateway::server::{app, AppState};
+use mock_gateway::sqlite_store;
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+
+static NEXT: AtomicUsize = AtomicUsize::new(1);
+
+/// sha256("[]") — the tree cursor of an empty files
+/// root, computed independently (python3 hashlib),
+/// never copied from code output.
+const EMPTY_TREE_CURSOR: &str =
+    "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945";
+
+/// sha256("probe.txt") — the path hash of the probe
+/// file, computed independently (python3 hashlib).
+const PROBE_PATH_HASH: &str =
+    "a4c25c3a462047abd86f67138f5209ad1fa94f6852de8bd8287fd7bd4f218699";
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "bu2agent-ns1-{tag}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn build_sqlite_state(dir: &Path) -> AppState {
+    let state = AppState::with_files_root_and_approvals(
+        dir.join("files"),
+        Some(dir.join("approvals.jsonl")),
+    )
+    .with_sqlite_path(dir.join("gateway.sqlite3"));
+    state.sqlite_import_and_switch().expect("switch");
+    state
+}
+
+fn build_jsonl_state(dir: &Path) -> AppState {
+    AppState::with_files_root_and_approvals(dir.join("files"), Some(dir.join("approvals.jsonl")))
+}
+
+struct Harness {
+    dir: PathBuf,
+    url: String,
+    client: reqwest::Client,
+    #[allow(dead_code)]
+    server: Option<tokio::task::JoinHandle<()>>,
+    state: AppState,
+}
+
+impl Harness {
+    async fn serve() -> Self {
+        let dir = temp_dir("harness");
+        std::fs::create_dir_all(dir.join("files")).unwrap();
+        let state = build_sqlite_state(&dir);
+        let serve_state = state.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app(serve_state)).await.unwrap()
+        });
+        Self {
+            dir,
+            url,
+            client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(60))
+                .build()
+                .unwrap(),
+            server: Some(server),
+            state,
+        }
+    }
+
+    fn db(&self) -> rusqlite::Connection {
+        let conn = sqlite_store::open_db(&self.dir.join("gateway.sqlite3")).expect("open db");
+        conn.busy_timeout(Duration::from_secs(5))
+            .expect("busy timeout");
+        conn
+    }
+
+    async fn ok(&self, path: &str, value: Value) -> Value {
+        let response = self
+            .client
+            .post(format!("{}{}", self.url, path))
+            .json(&value)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        let body: Value = response.json().await.unwrap_or(Value::Null);
+        assert_eq!(status, 200, "{path}: {body}");
+        body
+    }
+
+    fn file_changed_events(&self) -> Vec<Value> {
+        let conn = self.db();
+        let events = sqlite_store::list_events(&conn).unwrap();
+        events
+            .iter()
+            .filter(|e| e.event_type == "file.changed")
+            .map(|e| serde_json::from_str(&e.payload_json).unwrap())
+            .collect()
+    }
+
+    fn count_events(&self, event_type: &str) -> usize {
+        let conn = self.db();
+        sqlite_store::list_events(&conn)
+            .unwrap()
+            .iter()
+            .filter(|e| e.event_type == event_type)
+            .count()
+    }
+
+    fn files_root_cursor(&self) -> String {
+        let conn = self.db();
+        sqlite_store::list_sources(&conn)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.source_id == "files-root")
+            .expect("files-root row must exist")
+            .cursor
+    }
+
+    fn watcher_cursor(&self) -> i64 {
+        let conn = self.db();
+        sqlite_store::list_event_cursors(&conn)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.consumer_name == "files-watcher")
+            .expect("files-watcher cursor must exist")
+            .last_event_id
+    }
+
+    fn enqueue_notification(&self, execution_id: &str, topic: &str) -> sqlite_store::OutboxRow {
+        let mut conn = self.db();
+        let summary = sqlite_store::canonical_json(&json!({
+            "kind": "notification",
+            "topic": topic,
+        }));
+        sqlite_store::enqueue_outbox(&mut conn, execution_id, &summary)
+            .expect("enqueue notification")
+    }
+}
+
+fn daytime_clock() -> sqlite_store::DispatcherClock {
+    sqlite_store::DispatcherClock::fixed_for_test(10, 0, sqlite_store::now_ms() as i64)
+}
+
+/// N1: a file change with no subscription is recorded
+/// by one tick-observation call — one `file.changed`
+/// event, the `files-watcher` cursor advanced, the
+/// `files-root` cursor advanced.
+#[tokio::test]
+async fn test_n1_tick_observation_writes_events() {
+    let h = Harness::serve().await;
+    // Baseline: the first observation only builds the
+    // baseline — no events, root cursor at the empty
+    // tree.
+    h.state.observe_files_root_once();
+    assert!(h.file_changed_events().is_empty());
+    assert_eq!(h.files_root_cursor(), EMPTY_TREE_CURSOR);
+    // Change one file, no subscription anywhere.
+    std::fs::write(h.dir.join("files").join("probe.txt"), "hello ns-1").unwrap();
+    h.state.observe_files_root_once();
+    // Exactly one file.changed event: path hash + the
+    // cursor transition, never file content.
+    let events = h.file_changed_events();
+    assert_eq!(events.len(), 1, "one changed file, one event: {events:?}");
+    let payload = &events[0];
+    assert_eq!(payload["path_hash"], PROBE_PATH_HASH);
+    assert_eq!(payload["old_cursor"], EMPTY_TREE_CURSOR);
+    let cursor1 = h.files_root_cursor();
+    assert_eq!(payload["new_cursor"], cursor1);
+    assert_ne!(cursor1, EMPTY_TREE_CURSOR);
+    assert!(
+        !payload.to_string().contains("hello ns-1"),
+        "no file content in the event: {payload}"
+    );
+    // The files-watcher cursor advanced to the event
+    // id, and the fold still holds.
+    let conn = h.db();
+    let all_events = sqlite_store::list_events(&conn).unwrap();
+    let changed_id = all_events
+        .iter()
+        .find(|e| e.event_type == "file.changed")
+        .unwrap()
+        .id;
+    assert_eq!(h.watcher_cursor(), changed_id);
+    assert!(
+        sqlite_store::fold_matches_tables(&conn).unwrap(),
+        "fold must hold after tick observation"
+    );
+}
+
+/// N2: the first tick observation only builds the
+/// baseline — no events, root cursor advances to the
+/// current tree; a no-change tick writes nothing.
+#[tokio::test]
+async fn test_n2_first_tick_builds_baseline_only() {
+    let h = Harness::serve().await;
+    assert_eq!(h.files_root_cursor(), "", "seed cursor starts empty");
+    h.state.observe_files_root_once();
+    assert!(h.file_changed_events().is_empty());
+    assert_eq!(h.files_root_cursor(), EMPTY_TREE_CURSOR);
+    // A second tick with no changes writes nothing.
+    h.state.observe_files_root_once();
+    assert!(h.file_changed_events().is_empty());
+    assert_eq!(h.files_root_cursor(), EMPTY_TREE_CURSOR);
+}
+
+/// N3: tick observation and subscribe share one
+/// baseline — a tick-recorded change is not re-reported
+/// by a later subscribe, and a subscribe with a stale
+/// cursor sees the change without writing a duplicate
+/// event.
+#[tokio::test]
+async fn test_n3_tick_and_subscribe_do_not_break_each_other() {
+    let h = Harness::serve().await;
+    h.state.observe_files_root_once();
+    let cursor0 = h.files_root_cursor();
+    assert_eq!(cursor0, EMPTY_TREE_CURSOR);
+    std::fs::write(h.dir.join("files").join("probe.txt"), "hello ns-1").unwrap();
+    h.state.observe_files_root_once();
+    assert_eq!(h.file_changed_events().len(), 1);
+    let cursor1 = h.files_root_cursor();
+    assert_ne!(cursor1, cursor0);
+    // Subscribe with the current cursor: nothing new,
+    // no duplicate event.
+    let current = h
+        .ok("/files/subscribe", json!({"path": "", "cursor": cursor1, "wait_ms": 0}))
+        .await;
+    assert_eq!(current["changed"], false);
+    assert_eq!(current["cursor"], cursor1);
+    assert_eq!(h.file_changed_events().len(), 1, "no duplicate event");
+    assert_eq!(h.files_root_cursor(), cursor1);
+    // Subscribe with the stale baseline cursor: sees
+    // the change, still no duplicate event.
+    let stale = h
+        .ok("/files/subscribe", json!({"path": "", "cursor": cursor0, "wait_ms": 0}))
+        .await;
+    assert_eq!(stale["changed"], true);
+    assert_eq!(stale["cursor"], cursor1);
+    assert_eq!(h.file_changed_events().len(), 1, "no duplicate event");
+    assert_eq!(h.files_root_cursor(), cursor1);
+}
+
+/// N4: a failing observation step does not affect the
+/// other sweeper steps. The failure is delivered via
+/// the guard path (JSONL mode — no SQLite): the step
+/// returns silently, and the Outbox step that follows
+/// in tick order still runs to its own guard return.
+/// On a healthy SQLite state the two steps run in tick
+/// order and each produces its own effect.
+#[tokio::test]
+async fn test_n4_observation_failure_does_not_affect_outbox() {
+    // Guard failure: no SQLite at all.
+    let dir = temp_dir("jsonl");
+    std::fs::create_dir_all(dir.join("files")).unwrap();
+    let jsonl = build_jsonl_state(&dir);
+    jsonl.observe_files_root_once();
+    assert_eq!(
+        jsonl.deliver_pending_outbox(),
+        0,
+        "guard return, no panic"
+    );
+    // Healthy SQLite: two ticks in sweeper order
+    // (deliver, then observe).
+    let h = Harness::serve().await;
+    let _row = h.enqueue_notification("exec-n4-1", "n4-topic");
+    assert_eq!(
+        h.state.deliver_pending_outbox_with_clock(Some(daytime_clock())),
+        1,
+        "tick 1 delivers the notification"
+    );
+    h.state.observe_files_root_once();
+    assert!(h.file_changed_events().is_empty(), "tick 1 builds baseline");
+    std::fs::write(h.dir.join("files").join("probe.txt"), "hello ns-1").unwrap();
+    assert_eq!(
+        h.state.deliver_pending_outbox_with_clock(Some(daytime_clock())),
+        0,
+        "tick 2 has nothing left to deliver"
+    );
+    h.state.observe_files_root_once();
+    assert_eq!(h.file_changed_events().len(), 1, "tick 2 records the change");
+    assert_eq!(h.count_events("outbox.sent"), 1);
+    assert_eq!(
+        h.file_changed_events().len(),
+        1,
+        "delivery left file events alone"
+    );
+}

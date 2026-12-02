@@ -2609,6 +2609,34 @@ impl AppState {
         }
     }
 
+    /// NS-1 (Q-NS-01 A, Q-NS-03): one background
+    /// observation of the files root, riding the
+    /// assignment sweeper's 10 s tick — no second
+    /// scheduler. Runs after Outbox delivery in the
+    /// same tick; the two steps are independent (this
+    /// returns `()` and never propagates an error, so
+    /// a failed observation cannot short-circuit the
+    /// tick). Root path is always `""` (Q-NS-04); the
+    /// first call only builds the baseline, exactly
+    /// like a first subscribe (no backfill — that is
+    /// NS-2). SQLite-only, under the same guard as
+    /// `deliver_pending_outbox` (Q-NS-17): JSONL mode
+    /// skips silently. Reuses `collect_tree` +
+    /// `tree_cursor` + `note_tree_observation`, so the
+    /// diff, the `file.changed` record path, and the
+    /// `files-watcher` cursor are the D1-4 ones.
+    pub fn observe_files_root_once(&self) {
+        if self.sqlite_mode() != StateBackend::Sqlite || self.sqlite_is_broken() {
+            return;
+        }
+        let Ok(entries) = crate::routes_files::collect_tree(&self.files_root, "", 32) else {
+            eprintln!("warning: NS-1 file observation failed: collect tree");
+            return;
+        };
+        let cursor = crate::routes_files::tree_cursor(&entries);
+        crate::routes_files::note_tree_observation(self, "", &entries, &cursor);
+    }
+
     /// D1-3 C-1: the timed-Outbox row scan, run from the
     /// assignment sweeper's 10 s tick — no second
     /// scheduler. Delivers due timed rows
@@ -8866,6 +8894,13 @@ pub fn spawn_assignment_sweeper(state: AppState) -> tokio::task::JoinHandle<()> 
             // D1-3: the Outbox deliverer rides the same
             // 10 s tick — no second scheduler.
             state.deliver_pending_outbox();
+            // NS-1: one background observation of the
+            // files root rides the same 10 s tick — no
+            // second scheduler. Runs after Outbox
+            // delivery (Q-NS-03); the step is
+            // independent (returns `()`, never errors),
+            // so it cannot short-circuit the tick.
+            state.observe_files_root_once();
             // D1-3 C-1: due timed Outbox rows ride the
             // same tick, after the event channel and
             // before due worker runs — no second scheduler.
