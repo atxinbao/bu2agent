@@ -55,7 +55,10 @@ use std::time::Duration;
 use axum::{extract::State, http::HeaderMap, routing::post, Json, Router};
 use mock_gateway::deepseek::{DeepSeekClient, DeepSeekConfig, DeepSeekCredentialBroker};
 use mock_gateway::deepseek_loop::DeepSeekLoopModel;
-use mock_gateway::loop_engine::{args_digest, Timeouts};
+use mock_gateway::execution_store::ExecutionFileRecord;
+use mock_gateway::loop_engine::{args_digest, normalize, ErrorCode, Timeouts};
+use mock_gateway::plan_store::{self, PlanStep};
+use mock_gateway::wake_driver::background_tool_allowed;
 use mock_gateway::memory_store::{self, DreamSession, MemoryRow, MemorySource};
 use mock_gateway::server::{app, AppState};
 use mock_gateway::sqlite_store::{self, DB_SCHEMA_VERSION};
@@ -76,6 +79,23 @@ fn temp_dir(tag: &str) -> PathBuf {
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
+
+/// J7: write one task row into the harness dir's
+/// tasks.jsonl BEFORE serve — `build_state` loads
+/// it at startup (`with_tasks_path`). The row must
+/// be written before `serve_from`, never after:
+/// the gateway never re-reads the file.
+fn write_task_jsonl(dir: &Path, task_id: &str, status: &str, plan_id: Option<&str>) {
+    let line = json!({
+        "task_id": task_id,
+        "directory": "proj",
+        "artifact_path": null,
+        "status": status,
+        "plan_id": plan_id,
+    });
+    std::fs::write(dir.join("tasks.jsonl"), format!("{line}\n")).unwrap();
+}
+
 
 async fn start_fake_deepseek() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -283,7 +303,11 @@ async fn start_scripted_deepseek(replies: Vec<Value>) -> (String, Arc<Mutex<Vec<
     (format!("http://{addr}"), requests)
 }
 
-fn build_state(dir: &Path, deepseek_base_url: &str, auto_drive: bool) -> AppState {
+/// `sqlite` false builds the JSONL-mode state
+/// (J7J9-J7): no gateway.sqlite3 file, so
+/// `state.sqlite` stays None — the only way to
+/// reach the memory.read unconfigured arm (J9-T7).
+fn build_state(dir: &Path, deepseek_base_url: &str, auto_drive: bool, sqlite: bool) -> AppState {
     let config = DeepSeekConfig {
         base_url: deepseek_base_url.to_string(),
         model: "fixture".to_string(),
@@ -325,9 +349,13 @@ fn build_state(dir: &Path, deepseek_base_url: &str, auto_drive: bool) -> AppStat
     .with_location_state_path(dir.join("locations.jsonl"))
     .with_worktree_state_path(dir.join("worktrees.jsonl"))
     .with_model_state_path(dir.join("model.jsonl"));
-    let state = state.with_sqlite_path(dir.join("gateway.sqlite3"));
-    state.sqlite_import_and_switch().expect("switch");
-    state
+    if sqlite {
+        let state = state.with_sqlite_path(dir.join("gateway.sqlite3"));
+        state.sqlite_import_and_switch().expect("switch");
+        state
+    } else {
+        state
+    }
 }
 
 struct Harness {
@@ -382,7 +410,7 @@ impl Harness {
         auto_drive: bool,
     ) -> Self {
         std::fs::create_dir_all(dir.join("files")).unwrap();
-        let state = build_state(&dir, &deepseek_base_url, auto_drive);
+        let state = build_state(&dir, &deepseek_base_url, auto_drive, true);
         let harness_state = state.clone();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -482,6 +510,39 @@ impl Harness {
             false,
         )
         .await
+    }
+
+    /// J7J9 (J9-T7): the scripted fake on a gateway
+    /// WITHOUT SQLite (JSONL mode) — the only way to
+    /// reach the memory.read "memory not configured"
+    /// arm, because `build_state` always configures
+    /// SQLite otherwise. Mirrors
+    /// `serve_from_with_headers` with the sqlite
+    /// flag off; the auto-driver is on so the loop
+    /// runs to completion on its own.
+    async fn serve_scripted_no_sqlite(replies: Vec<Value>) -> Self {
+        let dir = temp_dir("ao4j9");
+        let (deepseek_base_url, model_requests) = start_scripted_deepseek(replies).await;
+        std::fs::create_dir_all(dir.join("files")).unwrap();
+        let state = build_state(&dir, &deepseek_base_url, true, false);
+        let harness_state = state.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app(state)).await.unwrap() });
+        Self {
+            dir,
+            url,
+            client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(60))
+                .build()
+                .unwrap(),
+            deepseek_base_url,
+            server: Some(server),
+            state: harness_state,
+            model_requests,
+            model_auth_headers: Arc::new(Mutex::new(Vec::new())),
+            auto_drive: true,
+        }
     }
 
     fn model_requests(&self) -> Vec<Value> {
@@ -669,6 +730,54 @@ impl Harness {
         memory_store::insert_memory(&mut conn, &row).unwrap();
     }
 
+    /// J7: seed one Execution row straight into
+    /// SQLite (the seed_memory precedent: a fresh
+    /// connection, a direct store call). `number` is
+    /// the id suffix `resolve_progress_target` ranks
+    /// on with `max_by_key` — seeds use high numbers
+    /// (100/101) so they win over the execution-1
+    /// shell `loop_start` creates for the session.
+    fn seed_execution(&self, execution_id: &str, task_id: Option<&str>, session_id: &str) {
+        let mut conn = self.db();
+        let row = ExecutionFileRecord {
+            execution_id: execution_id.to_string(),
+            task_id: task_id.map(str::to_string),
+            loop_id: None,
+            session_id: Some(session_id.to_string()),
+            goal_id: None,
+            worker_session_id: None,
+            workspace_snapshot_id: None,
+            status: "running".to_string(),
+            origin_device_id: "test".to_string(),
+            schema_version: 1,
+        };
+        sqlite_store::upsert_execution(&mut conn, &row).unwrap();
+    }
+
+    /// J7: seed one plan version for a task straight
+    /// into SQLite. `create_plan` mints a NEW global
+    /// `plan-{next}` per version (plan-1 v1, then
+    /// plan-2 v2; the previous version becomes
+    /// "superseded"), so the caller must track the
+    /// minted ids — the plan draft's "plan-1 v1 /
+    /// plan-1 v2" wording is inaccurate (J7J9-J2).
+    fn seed_plan(&self, task_id: &str, steps: usize) {
+        let mut conn = self.db();
+        let steps: Vec<PlanStep> = (1..=steps as i64)
+            .map(|n| PlanStep {
+                step_no: n,
+                kind: "file_write".to_string(),
+                path: format!("notes/step{n}.txt"),
+                symbol: String::new(),
+                change: String::new(),
+                verify_cmd: String::new(),
+                expected: String::new(),
+            })
+            .collect();
+        plan_store::create_plan(&mut conn, task_id, &steps, &[], "fixture", "digest", "test", false, &[])
+            .unwrap();
+    }
+
     async fn loop_start(&self, body: Value) -> (StatusCode, Value) {
         let resp = self
             .client
@@ -769,7 +878,7 @@ impl Harness {
             old.abort();
             let _ = old.await;
         }
-        let state = build_state(&self.dir, &self.deepseek_base_url, self.auto_drive);
+        let state = build_state(&self.dir, &self.deepseek_base_url, self.auto_drive, true);
         self.state = state.clone();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         self.url = format!("http://{}", listener.local_addr().unwrap());
@@ -2785,4 +2894,503 @@ async fn ao6_f6b_ordinary_delete_still_works() {
         )
         .unwrap();
     assert_eq!(status, "succeeded");
+}
+
+// ============================================================
+// AO-4 J7/J9 follow-up (2026-12-02, §12 approved wholesale)
+// ============================================================
+//
+// J7: the progress chain (`load_loop_memory` ->
+// `resolve_progress_target` -> `render_progress`,
+// memory_context.rs) had no dedicated test — D1-D3
+// cover the instruction and notes layers only.
+// All six tests drive the chain through HTTP +
+// the recording fake and assert on the recorded
+// model request's messages[1] (the memory prefix).
+//
+// Expected lines below are HAND-COMPUTED from the
+// `render_progress` format strings, never copied
+// from the code's output (AGENTS.md discipline):
+//   full:    "任务 {task}（{status}）：计划 {plan} v{version}（{plan_status}），共 {n} 步；执行 {exec}：{status}"
+//   no-plan: "任务 {task}（{status}）：无计划；执行 {exec}：{status}"
+//   missing: "执行 {exec}：{status}（任务 {task} 记录缺失）"
+//   no-task: "执行 {exec}：{status}（无关联任务）"
+// The prefix is "[记忆·任务进度]\n" + the line.
+//
+// Two preflight corrections to the plan draft
+// (J7J9-J2/J7J9-J3, see the commit message):
+// - `create_plan` mints a NEW global plan-{next}
+//   per version, so T1 seeds plan-1 v1 (2 steps)
+//   then plan-2 v2 (3 steps); the task's plan_id
+//   points at "plan-2".
+// - Seeds use execution-100/101: `loop_start`
+//   creates its own execution-1 shell AFTER the
+//   start-time load, and `max_by_key(id_suffix)`
+//   ranks the seeds above it.
+// - The plan's expected "running" task status is
+//   corrected to "interrupted": `with_tasks_path`
+//   flips a "running" task to "interrupted" at
+//   startup (restart recovery), and the manual
+//   POST /tasks/update override deliberately
+//   cannot set "running" (`valid_task_status`
+//   accepts only created/draft_ready/completed/
+//   rejected/failed). The chain itself is
+//   status-agnostic — it renders whatever status
+//   the record has — so T1-T3 lock the line with
+//   the stored "interrupted" status.
+
+/// J7-T1 (full chain + latest-execution-wins):
+/// task-1 (running, plan-2 v2, 3 steps) with two
+/// executions — the line names execution-101,
+/// the higher suffix, not execution-100.
+#[tokio::test]
+async fn ao4_j7_t1_full_chain_latest_execution_wins() {
+    let dir = temp_dir("ao4j7");
+    write_task_jsonl(&dir, "task-1", "running", Some("plan-2"));
+    let (deepseek_base_url, model_requests) = start_recording_deepseek().await;
+    let h = Harness::serve_from(dir, deepseek_base_url, model_requests, false).await;
+    h.seed_plan("task-1", 2);
+    h.seed_plan("task-1", 3);
+    h.seed_execution("execution-100", Some("task-1"), "session-1");
+    h.seed_execution("execution-101", Some("task-1"), "session-1");
+    let (status, started) = h
+        .loop_start(json!({"prompt": "看看进度", "session_id": "session-1"}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let loop_id = started["loop_id"].as_str().unwrap().to_string();
+    let (status, view) = h.loop_resume(&loop_id).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["status"], "completed");
+    let requests = h.model_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["messages"][1]["role"], "user");
+    assert_eq!(
+        requests[0]["messages"][1]["content"].as_str().unwrap(),
+        "[记忆·任务进度]\n任务 task-1（interrupted）：计划 plan-2 v2（draft），共 3 步；执行 execution-101：running"
+    );
+}
+
+/// J7-T2 (plan-pointer-miss fallback): the task's
+/// plan_id points at "plan-9", which was never
+/// minted — the chain falls back to the latest
+/// plan for the task (plan-1 v1, 2 steps).
+#[tokio::test]
+async fn ao4_j7_t2_plan_pointer_miss_falls_back_to_latest() {
+    let dir = temp_dir("ao4j7");
+    write_task_jsonl(&dir, "task-1", "running", Some("plan-9"));
+    let (deepseek_base_url, model_requests) = start_recording_deepseek().await;
+    let h = Harness::serve_from(dir, deepseek_base_url, model_requests, false).await;
+    h.seed_plan("task-1", 2);
+    h.seed_execution("execution-100", Some("task-1"), "session-1");
+    let (status, started) = h
+        .loop_start(json!({"prompt": "看看进度", "session_id": "session-1"}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let loop_id = started["loop_id"].as_str().unwrap().to_string();
+    let (status, view) = h.loop_resume(&loop_id).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["status"], "completed");
+    let requests = h.model_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0]["messages"][1]["content"].as_str().unwrap(),
+        "[记忆·任务进度]\n任务 task-1（interrupted）：计划 plan-1 v1（draft），共 2 步；执行 execution-100：running"
+    );
+}
+
+/// J7-T3 (no plan): the task has no plan_id and
+/// no plan row — the line says "无计划".
+#[tokio::test]
+async fn ao4_j7_t3_no_plan() {
+    let dir = temp_dir("ao4j7");
+    write_task_jsonl(&dir, "task-1", "running", None);
+    let (deepseek_base_url, model_requests) = start_recording_deepseek().await;
+    let h = Harness::serve_from(dir, deepseek_base_url, model_requests, false).await;
+    h.seed_execution("execution-100", Some("task-1"), "session-1");
+    let (status, started) = h
+        .loop_start(json!({"prompt": "看看进度", "session_id": "session-1"}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let loop_id = started["loop_id"].as_str().unwrap().to_string();
+    let (status, view) = h.loop_resume(&loop_id).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["status"], "completed");
+    let requests = h.model_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0]["messages"][1]["content"].as_str().unwrap(),
+        "[记忆·任务进度]\n任务 task-1（interrupted）：无计划；执行 execution-100：running"
+    );
+}
+
+/// J7-T4 (missing task): the execution points at
+/// task-9, which has no record — the line says
+/// the task record is missing.
+#[tokio::test]
+async fn ao4_j7_t4_missing_task() {
+    let h = Harness::serve_recording().await;
+    h.seed_execution("execution-100", Some("task-9"), "session-1");
+    let (status, started) = h
+        .loop_start(json!({"prompt": "看看进度", "session_id": "session-1"}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let loop_id = started["loop_id"].as_str().unwrap().to_string();
+    let (status, view) = h.loop_resume(&loop_id).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["status"], "completed");
+    let requests = h.model_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0]["messages"][1]["content"].as_str().unwrap(),
+        "[记忆·任务进度]\n执行 execution-100：running（任务 task-9 记录缺失）"
+    );
+}
+
+/// J7-T5 (no task): no seed at all — the loop's
+/// own execution-1 shell is the latest execution
+/// for the session, and it carries no task.
+#[tokio::test]
+async fn ao4_j7_t5_no_task() {
+    let h = Harness::serve_recording().await;
+    let (status, started) = h
+        .loop_start(json!({"prompt": "看看进度", "session_id": "session-1"}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let loop_id = started["loop_id"].as_str().unwrap().to_string();
+    let (status, view) = h.loop_resume(&loop_id).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["status"], "completed");
+    let requests = h.model_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0]["messages"][1]["content"].as_str().unwrap(),
+        "[记忆·任务进度]\n执行 execution-1：running（无关联任务）"
+    );
+}
+
+/// J7-T6 (no execution, empty layer): the loop
+/// starts WITHOUT a session_id, so
+/// `resolve_progress_target` has no session to
+/// resolve — the prefix carries the instruction
+/// layer only, and NO progress section at all.
+/// (The T6-as-written form — loop_start with a
+/// session — can never observe an empty progress
+/// layer, because loop_start always creates an
+/// execution for the session; J7J9-J4.)
+#[tokio::test]
+async fn ao4_j7_t6_no_execution_empty_layer() {
+    let h = Harness::serve_recording().await;
+    h.seed_memory("memory-1", "user", "每天早上九点提醒我喝水。", 1_000);
+    let (status, started) = h.loop_start(json!({"prompt": "看看进度"})).await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let loop_id = started["loop_id"].as_str().unwrap().to_string();
+    let (status, view) = h.loop_resume(&loop_id).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["status"], "completed");
+    let requests = h.model_requests();
+    assert_eq!(requests.len(), 1);
+    let prefix = requests[0]["messages"][1]["content"].as_str().unwrap();
+    assert_eq!(prefix, "[记忆·指令]\n[memory-1 user] 每天早上九点提醒我喝水。");
+    assert!(!prefix.contains("[记忆·任务进度]"));
+}
+
+/// J9-T1 (normalize): the memory.read arg arm
+/// accepts a non-empty memory_id (≤4096 chars),
+/// rejects empty / wrong-type / over-long /
+// extra-arg inputs, and does not accept any
+/// other tool name through this arm.
+#[test]
+fn ao4_j9_t1_normalize_memory_read() {
+    let ok = normalize("memory.read", &json!({"memory_id": "memory-1"})).unwrap();
+    assert_eq!(ok.get("memory_id").map(String::as_str), Some("memory-1"));
+    for bad in [
+        json!({}),
+        json!({"memory_id": ""}),
+        json!({"memory_id": "   "}),
+        json!({"memory_id": "memory-1", "extra": 1}),
+        json!({"memory_id": 7}),
+        json!({"memory_id": "x".repeat(4097)}),
+    ] {
+        assert_eq!(
+            normalize("memory.read", &bad),
+            Err(ErrorCode::InvalidArguments),
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        normalize("memory.write", &json!({"memory_id": "memory-1"})),
+        Err(ErrorCode::InvalidTool)
+    );
+}
+
+/// J9-T2 (scripted end-to-end): a main loop whose
+/// model proposes memory_read gets the full text
+/// back as a tool result and completes. The index
+/// line the model saw is
+/// "[memory-1 project 索引] 笔记全文：第一次取回。"
+/// (content 11 chars, no ellipsis); the rendered
+/// body is "[memory-1 project] 笔记全文：第一次取回。"
+/// — 52 bytes, sha256 (python hashlib, computed
+/// before writing this test):
+/// 171fe38a0171c862e2065395e08ad00f82f7425f00a1e038c83cf050be496578
+#[tokio::test]
+async fn ao4_j9_t2_scripted_fetch_returns_full_text() {
+    let read_reply = json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"memory_read","arguments":"{\"memory_id\":\"memory-1\"}"}}]},"finish_reason":"tool_calls"}]});
+    let h = Harness::serve_scripted_driven(vec![read_reply]).await;
+    h.seed_memory("memory-1", "project", "笔记全文：第一次取回。", 1_000);
+    let (status, started) = h.loop_start(json!({"prompt": "把那条笔记念给我听"})).await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let loop_id = started["loop_id"].as_str().unwrap().to_string();
+    let view = h.wait_loop_status(&loop_id, "completed").await;
+    assert_eq!(view["final_text"], "done");
+    let requests = h.model_requests();
+    assert_eq!(requests.len(), 2, "proposal + final");
+    assert!(requests[0]["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("[memory-1 project 索引] 笔记全文：第一次取回。"));
+    let tool_msg = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .expect("tool result delivered to the model");
+    let delivered: Value = serde_json::from_str(tool_msg["content"].as_str().unwrap()).unwrap();
+    assert_eq!(delivered["status"], "succeeded");
+    assert_eq!(delivered["body"], "[memory-1 project] 笔记全文：第一次取回。");
+    let calls = view["calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["tool"], "memory.read");
+    assert_eq!(calls[0]["status"], "succeeded");
+    assert_eq!(calls[0]["result"]["body_digest"]["bytes"], 52);
+    assert_eq!(
+        calls[0]["result"]["body_digest"]["sha256"],
+        "171fe38a0171c862e2065395e08ad00f82f7425f00a1e038c83cf050be496578"
+    );
+}
+
+/// J9-T3 (unknown id): the tool result is a
+/// failed result with body "memory not found" —
+/// never a crash, never a dispatch error.
+#[tokio::test]
+async fn ao4_j9_t3_unknown_id_fails_cleanly() {
+    let read_reply = json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"memory_read","arguments":"{\"memory_id\":\"memory-9\"}"}}]},"finish_reason":"tool_calls"}]});
+    let h = Harness::serve_scripted_driven(vec![read_reply]).await;
+    let (status, started) = h.loop_start(json!({"prompt": "读一条不存在的笔记"})).await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let loop_id = started["loop_id"].as_str().unwrap().to_string();
+    let view = h.wait_loop_status(&loop_id, "completed").await;
+    assert_eq!(view["final_text"], "done");
+    let requests = h.model_requests();
+    assert_eq!(requests.len(), 2, "proposal + final");
+    let tool_msg = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .expect("failed tool result delivered to the model");
+    let delivered: Value = serde_json::from_str(tool_msg["content"].as_str().unwrap()).unwrap();
+    assert_eq!(delivered["status"], "failed");
+    assert_eq!(delivered["error"], "tool_failed");
+    assert_eq!(delivered["body"], "memory not found");
+    let calls = view["calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["tool"], "memory.read");
+    assert_eq!(calls[0]["status"], "failed");
+    assert_eq!(calls[0]["error"], "tool_failed");
+}
+
+/// J9-T4 (tombstoned): a deleted memory reads
+/// exactly like an unknown id — "memory not
+/// found", no tombstone content leaks.
+#[tokio::test]
+async fn ao4_j9_t4_tombstoned_reads_as_not_found() {
+    let read_reply = json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"memory_read","arguments":"{\"memory_id\":\"memory-1\"}"}}]},"finish_reason":"tool_calls"}]});
+    let h = Harness::serve_scripted_driven(vec![read_reply]).await;
+    h.seed_memory("memory-1", "project", "已经删掉的笔记。", 1_000);
+    memory_store::delete_memory(&mut h.db(), "memory-1", "test").unwrap();
+    let (status, started) = h.loop_start(json!({"prompt": "读一条已删的笔记"})).await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let loop_id = started["loop_id"].as_str().unwrap().to_string();
+    let view = h.wait_loop_status(&loop_id, "completed").await;
+    assert_eq!(view["final_text"], "done");
+    let requests = h.model_requests();
+    assert_eq!(requests.len(), 2, "proposal + final");
+    let tool_msg = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .expect("failed tool result delivered to the model");
+    let delivered: Value = serde_json::from_str(tool_msg["content"].as_str().unwrap()).unwrap();
+    assert_eq!(delivered["status"], "failed");
+    assert_eq!(delivered["body"], "memory not found");
+    assert!(!delivered["body"].as_str().unwrap().contains("已经删掉"));
+    let calls = view["calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["tool"], "memory.read");
+    assert_eq!(calls[0]["status"], "failed");
+}
+
+/// J9-T5 (truncation): a 5000-char row returns
+/// the note FIRST — "（全文共 5000 字，已截断）"
+/// — then the first 4000 chars. The full
+/// rendering is "[memory-1 project] " + the note
+/// (17 chars, 37 bytes) + "甲"×4000 = 4036 chars,
+/// 12056 bytes, sha256 (python hashlib, computed
+/// before writing this test):
+/// 43a59f2968e34dc65b554b0044cb4641960ac8ec53aefe23f8dc8366d0a7d190
+/// The note leads because the pre-existing
+/// 4096-byte ToolMessage cap (loop_engine.rs) cuts
+/// the tail for CJK-heavy rows: the model-visible
+/// wire body is "[memory-1 project] " + note +
+/// "甲"×1346 = 4094 bytes, truncated=true — the
+/// note survives the cap (J7J9-J8).
+#[tokio::test]
+async fn ao4_j9_t5_long_row_truncates_with_note() {
+    let read_reply = json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"memory_read","arguments":"{\"memory_id\":\"memory-1\"}"}}]},"finish_reason":"tool_calls"}]});
+    let h = Harness::serve_scripted_driven(vec![read_reply]).await;
+    h.seed_memory("memory-1", "project", &"甲".repeat(5000), 1_000);
+    let (status, started) = h.loop_start(json!({"prompt": "读一条很长的笔记"})).await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let loop_id = started["loop_id"].as_str().unwrap().to_string();
+    let view = h.wait_loop_status(&loop_id, "completed").await;
+    assert_eq!(view["final_text"], "done");
+    let requests = h.model_requests();
+    assert_eq!(requests.len(), 2, "proposal + final");
+    let calls = view["calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["tool"], "memory.read");
+    assert_eq!(calls[0]["status"], "succeeded");
+    assert_eq!(calls[0]["result"]["body_digest"]["bytes"], 12056);
+    assert_eq!(
+        calls[0]["result"]["body_digest"]["sha256"],
+        "43a59f2968e34dc65b554b0044cb4641960ac8ec53aefe23f8dc8366d0a7d190"
+    );
+    let tool_msg = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .expect("tool result delivered to the model");
+    let delivered: Value = serde_json::from_str(tool_msg["content"].as_str().unwrap()).unwrap();
+    assert_eq!(delivered["status"], "succeeded");
+    assert_eq!(delivered["truncated"], true);
+    assert_eq!(
+        delivered["body"],
+        format!(
+            "[memory-1 project] （全文共 5000 字，已截断）\n{}",
+            "甲".repeat(1346)
+        )
+    );
+    assert!(delivered["body"].as_str().unwrap().contains("已截断"));
+}
+
+/// J9-T6 (gates): memory.read is background-
+/// allowed (the wake-driver unit list) but the
+/// research hard gate refuses it. The refusal is
+/// exercised through the Planner's internal
+/// research loop — the Planner's first direct call
+/// asks for research (scripted reply #1), and
+/// `run_planner_research` starts the loop through
+/// the same `start_research` the HTTP route uses
+/// (R4-J2); the loop's first model call gets the
+/// scripted memory_read proposal (reply #2). A
+/// manual research loop would need a gated fake
+/// to hold the task in "running" between tasks/run
+/// and research/start (the orc_research GatedFake
+/// pattern); the gate under test is the identical
+/// `complete_work` check either way (J7J9-J6), so
+/// this test asserts on the recorded model
+/// requests: the proposal, then the failed tool
+/// result (invalid_tool) delivered to the model.
+/// The Planner's later fate (it gets a "done"
+/// report, then a failing second round) is not
+/// asserted here.
+#[tokio::test]
+async fn ao4_j9_t6_background_allowed_research_refused() {
+    assert!(background_tool_allowed("memory.read"));
+    let planner_reply = json!({"choices":[{"message":{"role":"assistant","content":"{\"needs_file_change\":false,\"steps\":[],\"research\":{\"question\":\"这条笔记说了什么？\"}}"},"finish_reason":"stop"}]});
+    let read_reply = json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"memory_read","arguments":"{\"memory_id\":\"memory-1\"}"}}]},"finish_reason":"tool_calls"}]});
+    let h = Harness::serve_scripted_driven(vec![planner_reply, read_reply]).await;
+    h.seed_memory("memory-1", "project", "笔记全文。", 1_000);
+    std::fs::create_dir_all(h.dir.join("files").join("proj")).unwrap();
+    std::fs::write(h.dir.join("files").join("proj").join("notes.txt"), "hello\n").unwrap();
+    let (status, created) = h.post_json("/tasks/create", json!({"directory": "proj"})).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let task_id = created["task_id"].as_str().unwrap().to_string();
+    let (status, ran) = h.post_json("/tasks/run", json!({"task_id": task_id})).await;
+    assert_eq!(status, StatusCode::OK, "{ran}");
+    // The Planner's research loop runs in the
+    // background; poll the recorded requests until
+    // the proposal + its failed delivery both land:
+    // [0] Planner direct call, [1] research loop
+    // first call (system + user only), [2] the
+    // follow-up — carrying BOTH the assistant's
+    // memory_read proposal and the failed tool
+    // result the gate delivered.
+    let mut requests = h.model_requests();
+    for _ in 0..100 {
+        if requests.len() >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        requests = h.model_requests();
+    }
+    assert!(requests.len() >= 3, "planner made {} requests", requests.len());
+    let follow_up = &requests[2];
+    let proposal = follow_up["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "assistant")
+        .expect("proposal message");
+    assert_eq!(
+        proposal["tool_calls"][0]["function"]["name"], "memory_read",
+        "planner research loop proposed memory_read: {proposal}"
+    );
+    // The same request carries the failed tool
+    // result — the research gate refused the
+    // proposal (Failed + InvalidTool), never
+    // dispatched it.
+    let tool_msg = follow_up["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .expect("failed tool result delivered to the model");
+    let delivered: Value = serde_json::from_str(tool_msg["content"].as_str().unwrap()).unwrap();
+    assert_eq!(delivered["status"], "failed");
+    assert_eq!(delivered["error"], "invalid_tool");
+}
+
+/// J9-T7 (unconfigured, J7J9-J4): in JSONL mode
+/// (no SQLite) the arm returns the failed result
+/// "memory not configured" — the loop still runs
+/// to completion on the fallback reply.
+#[tokio::test]
+async fn ao4_j9_t7_no_sqlite_fails_cleanly() {
+    let read_reply = json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"memory_read","arguments":"{\"memory_id\":\"memory-1\"}"}}]},"finish_reason":"tool_calls"}]});
+    let h = Harness::serve_scripted_no_sqlite(vec![read_reply]).await;
+    let (status, started) = h.loop_start(json!({"prompt": "读一条笔记"})).await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let loop_id = started["loop_id"].as_str().unwrap().to_string();
+    let view = h.wait_loop_status(&loop_id, "completed").await;
+    assert_eq!(view["final_text"], "done");
+    let requests = h.model_requests();
+    assert_eq!(requests.len(), 2, "proposal + final");
+    let tool_msg = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .expect("failed tool result delivered to the model");
+    let delivered: Value = serde_json::from_str(tool_msg["content"].as_str().unwrap()).unwrap();
+    assert_eq!(delivered["status"], "failed");
+    assert_eq!(delivered["error"], "tool_failed");
+    assert_eq!(delivered["body"], "memory not configured");
+    let calls = view["calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["tool"], "memory.read");
+    assert_eq!(calls[0]["status"], "failed");
 }

@@ -1908,6 +1908,76 @@ impl AppState {
             }
             return outcome;
         }
+        // AO4-J9: loop-only read of one memory row by id —
+        // the on-demand half of "index first, full text on
+        // demand". The id comes from the notes index lines
+        // ([memory-N layer 索引] ...) the loop sees in its
+        // memory prefix. Read-only: no Effect, no approval.
+        // A tombstoned row answers as unknown (a deleted
+        // memory stays deleted; the loop is not an audit
+        // reader), and an unconfigured SQLite answers as
+        // unconfigured, never as an empty success. The arm
+        // sits BEFORE the file fallthrough below (like
+        // fs.read): the fallthrough indexes args["path"],
+        // which memory.read args do not carry.
+        if tool == "memory.read" {
+            let Some(memory_id) = args.get("memory_id").cloned() else {
+                return ToolOutcome::failed(ErrorCode::InvalidArguments);
+            };
+            if memory_id.is_empty() {
+                return ToolOutcome::failed(ErrorCode::InvalidArguments);
+            }
+            let Some(sqlite) = &self.sqlite else {
+                return ToolOutcome {
+                    status: crate::loop_engine::CallStatus::Failed,
+                    error: Some(ErrorCode::ToolFailed),
+                    body: "memory not configured".to_string(),
+                };
+            };
+            let row = {
+                let conn = sqlite.lock().expect("sqlite lock");
+                match crate::memory_store::get_memory(&conn, &memory_id) {
+                    Ok(row) => row,
+                    Err(_) => {
+                        return ToolOutcome {
+                            status: crate::loop_engine::CallStatus::Failed,
+                            error: Some(ErrorCode::ToolFailed),
+                            body: "memory read failed".to_string(),
+                        };
+                    }
+                }
+            };
+            let Some(row) = row.filter(|row| !row.deleted) else {
+                return ToolOutcome {
+                    status: crate::loop_engine::CallStatus::Failed,
+                    error: Some(ErrorCode::ToolFailed),
+                    body: "memory not found".to_string(),
+                };
+            };
+            // The saver caps nothing, so one row could eat
+            // the round's budget whole: truncate like
+            // email.message does, and name the full length
+            // so the model knows there is more. The note
+            // goes BEFORE the head, not after it: the wire
+            // body is capped at 4096 bytes
+            // (ToolMessage::from_outcome), so a trailing
+            // note is cut off for CJK-heavy rows while a
+            // leading note always reaches the model
+            // (J7J9-J8).
+            const MEMORY_READ_CHARS: usize = 4000;
+            let total = row.content.chars().count();
+            if total > MEMORY_READ_CHARS {
+                let head: String = row.content.chars().take(MEMORY_READ_CHARS).collect();
+                return ToolOutcome::success(format!(
+                    "[{} {}] （全文共 {} 字，已截断）\n{}",
+                    row.memory_id, row.layer, total, head
+                ));
+            }
+            return ToolOutcome::success(format!(
+                "[{} {}] {}",
+                row.memory_id, row.layer, row.content
+            ));
+        }
         // R4-F2 (Q-R4F-01/02): loop-only read of one text
         // file under the resolved root — explicit
         // worktree_id wins, else the loop's binding, else
@@ -4592,7 +4662,7 @@ fn seed_sources_from(
 /// — the only tools an entry point can invoke today.
 /// Local definition (no runtime evidence behind the
 /// choice beyond the whitelist itself); keep in sync with
-/// `loop_engine::normalize` (same 13 names, same order).
+/// `loop_engine::normalize` (same 15 names, same order).
 const MANDATE_TOOLS: &[&str] = &[
     "fs.list",
     "fs.read",
@@ -4608,6 +4678,7 @@ const MANDATE_TOOLS: &[&str] = &[
     "git.read",
     "worker.run",
     "worker.wait",
+    "memory.read",
 ];
 
 /// The `allowed_json` document for a new Mandate

@@ -703,7 +703,7 @@ fn reply_estimate_text(reply: &Result<ModelReply, ModelError>) -> String {
 }
 
 pub fn normalize(tool: &str, args: &Value) -> Result<BTreeMap<String, String>, ErrorCode> {
-    if !matches!(tool, "fs.list" | "fs.read" | "fs.write" | "reminders.list" | "reminders.set_completed" | "email.threads" | "email.message" | "imessage.threads" | "contacts.search" | "location.current" | "code.search" | "git.read" | "worker.run" | "worker.wait") {
+    if !matches!(tool, "fs.list" | "fs.read" | "fs.write" | "reminders.list" | "reminders.set_completed" | "email.threads" | "email.message" | "imessage.threads" | "contacts.search" | "location.current" | "code.search" | "git.read" | "worker.run" | "worker.wait" | "memory.read") {
         return Err(ErrorCode::InvalidTool);
     }
     let object = args.as_object().ok_or(ErrorCode::InvalidArguments)?;
@@ -840,6 +840,24 @@ pub fn normalize(tool: &str, args: &Value) -> Result<BTreeMap<String, String>, E
             .filter(|id| !id.trim().is_empty() && id.len() <= 4096)
             .ok_or(ErrorCode::InvalidArguments)?;
         return Ok(BTreeMap::from([("id".into(), id.to_string())]));
+    }
+    if tool == "memory.read" {
+        // AO4-J9: fetch one memory row by id. The id is
+        // validated exactly like the email.message id
+        // (non-empty, bounded); only memory_id is
+        // accepted, nothing else.
+        if object.keys().any(|k| k.as_str() != "memory_id") {
+            return Err(ErrorCode::InvalidArguments);
+        }
+        let memory_id = object
+            .get("memory_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty() && id.len() <= 4096)
+            .ok_or(ErrorCode::InvalidArguments)?;
+        return Ok(BTreeMap::from([(
+            "memory_id".into(),
+            memory_id.to_string(),
+        )]));
     }
     if tool == "git.read" {
         // P3-C: read-only git status/diff. operation is
@@ -2147,7 +2165,7 @@ impl LoopEngine {
                                 // joins them here.
                                 let tool = if matches!(
                                     proposal.tool.as_str(),
-                                    "fs.list" | "fs.read" | "fs.write" | "reminders.list" | "reminders.set_completed" | "email.threads" | "email.message" | "imessage.threads" | "contacts.search" | "location.current" | "code.search" | "git.read" | "worker.run" | "worker.wait"
+                                    "fs.list" | "fs.read" | "fs.write" | "reminders.list" | "reminders.set_completed" | "email.threads" | "email.message" | "imessage.threads" | "contacts.search" | "location.current" | "code.search" | "git.read" | "worker.run" | "worker.wait" | "memory.read"
                                 ) {
                                     proposal.tool.clone()
                                 } else {

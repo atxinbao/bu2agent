@@ -102,6 +102,7 @@ pub fn background_tool_allowed(tool: &str) -> bool {
             | "code.search"
             | "git.read"
             | "worker.wait"
+            | "memory.read"
     )
 }
 
@@ -567,6 +568,7 @@ mod tests {
             "code.search",
             "git.read",
             "worker.wait",
+            "memory.read",
         ] {
             assert!(background_tool_allowed(tool), "{tool} must be allowed");
         }
