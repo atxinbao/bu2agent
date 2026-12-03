@@ -361,6 +361,14 @@ pub struct AppState {
     // clears it, so the first post-restart subscribe
     // re-establishes the baseline instead of replaying.
     pub(crate) files_last_tree: Arc<Mutex<HashMap<String, Vec<FileEntryDto>>>>,
+    /// NS-3 (Q-NS-12, settled): the background
+    /// observation switch, read once at construction
+    /// from `MOCK_FILES_BACKGROUND_OBSERVE` ("0" /
+    /// "false" turns the tick observation off, anything
+    /// else — including unset — leaves it on). A plain
+    /// bool, not an Arc: the value is fixed for the
+    /// process lifetime.
+    pub(crate) background_observe: bool,
     pub(crate) locations: Arc<Mutex<HashMap<String, Location>>>,
     pub(crate) next_location_id: Arc<Mutex<u64>>,
     location_state_path: Option<PathBuf>,
@@ -460,6 +468,22 @@ pub fn resolve_origin_device_id(value: Option<String>) -> String {
     match value {
         Some(v) if !v.is_empty() => v,
         _ => "mac-local".to_string(),
+    }
+}
+
+/// NS-3 (Q-NS-12, settled): the background
+/// observation switch, read once at construction.
+/// `MOCK_FILES_BACKGROUND_OBSERVE` set to "0" or
+/// "false" (trimmed, case-insensitive) turns the tick
+/// observation off; unset, empty, or anything else
+/// leaves it on. Read in `with_files_root_and_approvals`
+/// — the single funnel constructor — so the production
+/// gateway (via `from_deepseek_config`) and the test
+/// harnesses all get the value from the same place.
+pub(crate) fn background_observe_from_env() -> bool {
+    match std::env::var("MOCK_FILES_BACKGROUND_OBSERVE") {
+        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false"),
+        Err(_) => true,
     }
 }
 
@@ -805,6 +829,7 @@ impl AppState {
             next_memory_id: Arc::new(Mutex::new(1)),
             source_registry: crate::source_registry::SourceRegistry::new(),
             files_last_tree: Arc::new(Mutex::new(HashMap::new())),
+            background_observe: background_observe_from_env(),
             project_state_path: None,
             locations: Arc::new(Mutex::new(HashMap::new())),
             next_location_id: Arc::new(Mutex::new(1)),
@@ -2698,14 +2723,29 @@ impl AppState {
     /// so there is nothing to diff against. The first
     /// tick runs at the first 10 s boundary after
     /// startup (the sweeper sleeps first); there is no
-    /// observe-on-startup step. SQLite-only, under the
-    /// same guard as `deliver_pending_outbox` (Q-NS-17):
+    /// observe-on-startup step. NS-3 (Q-NS-11, Q-NS-12,
+    /// settled): the tick also stops when the background
+    /// switch is off (`MOCK_FILES_BACKGROUND_OBSERVE`
+    /// "0"/"false", read once at construction) or when
+    /// the `files-root` source row is disconnected —
+    /// both stop the background observation only; a
+    /// foreground subscribe never checks either. A guard
+    /// read that fails skips the observation with a
+    /// warning (Q-NS-18); the tick itself is never
+    /// short-circuited. SQLite-only, under the same guard as
+    /// `deliver_pending_outbox` (Q-NS-17):
     /// JSONL mode skips silently. Reuses `collect_tree` +
     /// `tree_cursor` + `note_tree_observation`, so the
     /// diff, the `file.changed` record path, and the
     /// `files-watcher` cursor are the D1-4 ones.
     pub fn observe_files_root_once(&self) {
         if self.sqlite_mode() != StateBackend::Sqlite || self.sqlite_is_broken() {
+            return;
+        }
+        if !self.background_observe {
+            return;
+        }
+        if crate::routes_files::files_root_disconnected(self) {
             return;
         }
         let Ok(entries) = crate::routes_files::collect_tree(&self.files_root, "", 32) else {

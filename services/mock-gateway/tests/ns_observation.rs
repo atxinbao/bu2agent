@@ -14,6 +14,12 @@
 //! so no HTTP server is needed and there is no old
 //! server task to abort.
 //!
+//! NS-3 tests (plan §4, N8–N10): the shared baseline
+//! works from both directions (Q-NS-09); disconnect
+//! stops the tick but not the subscribe (Q-NS-11);
+//! the `MOCK_FILES_BACKGROUND_OBSERVE` switch stops
+//! the tick but not the subscribe (Q-NS-12).
+//!
 //! The step under test is `AppState::observe_files_root_once`
 //! (the same function the 10 s sweeper tick calls after
 //! Outbox delivery). Tests drive it directly — no
@@ -60,7 +66,25 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
+/// NS-3 (Q-NS-12): state construction is serialized
+/// in this binary — tests share one process env, and
+/// the background-observe switch is read at
+/// construction, so a test that sets
+/// `MOCK_FILES_BACKGROUND_OBSERVE` must hold this lock
+/// from the set until the state is built and the var is
+/// restored; every other construction in this file goes
+/// through the same lock, so no test can build a state
+/// while another test's var is in force. The lock only
+/// covers construction — once a state exists its switch
+/// value is a plain field.
+static STATE_BUILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn build_sqlite_state(dir: &Path) -> AppState {
+    let _guard = STATE_BUILD_LOCK.lock().unwrap();
+    build_sqlite_state_inner(dir)
+}
+
+fn build_sqlite_state_inner(dir: &Path) -> AppState {
     let state = AppState::with_files_root_and_approvals(
         dir.join("files"),
         Some(dir.join("approvals.jsonl")),
@@ -71,6 +95,7 @@ fn build_sqlite_state(dir: &Path) -> AppState {
 }
 
 fn build_jsonl_state(dir: &Path) -> AppState {
+    let _guard = STATE_BUILD_LOCK.lock().unwrap();
     AppState::with_files_root_and_approvals(dir.join("files"), Some(dir.join("approvals.jsonl")))
 }
 
@@ -88,6 +113,13 @@ impl Harness {
         let dir = temp_dir("harness");
         std::fs::create_dir_all(dir.join("files")).unwrap();
         let state = build_sqlite_state(&dir);
+        Self::serve_on(dir, state).await
+    }
+
+    /// Serve an already-built state (N10: the state was
+    /// built with the env switch set, so it must not be
+    /// rebuilt here).
+    async fn serve_on(dir: PathBuf, state: AppState) -> Self {
         let serve_state = state.clone();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -485,4 +517,221 @@ async fn test_n7_downtime_change_is_not_backfilled() {
     );
     assert_eq!(events[0]["path_hash"], PROBE2_PATH_HASH);
     assert_eq!(events[0]["old_cursor"], cursor_after);
+}
+
+/// Build a state with `MOCK_FILES_BACKGROUND_OBSERVE`
+/// set to `value`, restoring the previous value before
+/// returning. Holds STATE_BUILD_LOCK across the whole
+/// set → build → restore, so no other test can build a
+/// state while the var is in force.
+fn build_state_with_switch(dir: &Path, value: &str) -> AppState {
+    let _guard = STATE_BUILD_LOCK.lock().unwrap();
+    let prev = std::env::var_os("MOCK_FILES_BACKGROUND_OBSERVE");
+    std::env::set_var("MOCK_FILES_BACKGROUND_OBSERVE", value);
+    let state = build_sqlite_state_inner(dir);
+    match prev {
+        Some(v) => std::env::set_var("MOCK_FILES_BACKGROUND_OBSERVE", v),
+        None => std::env::remove_var("MOCK_FILES_BACKGROUND_OBSERVE"),
+    }
+    state
+}
+
+/// N8 (NS-3, Q-NS-09): the shared baseline works from
+/// the other direction too — a change first recorded by
+/// a subscribe is not re-recorded by a later tick, and
+/// a long-poll subscribe after the tick sees nothing new
+/// and writes no duplicate event. (N3 covers
+/// tick-then-subscribe; this covers subscribe-then-tick
+/// plus the wait_ms poll loop — the angles N3 does not
+/// reach.)
+#[tokio::test]
+async fn test_n8_subscribe_then_tick_no_duplicate() {
+    let h = Harness::serve().await;
+    h.state.observe_files_root_once();
+    std::fs::write(h.dir.join("files").join("probe.txt"), "hello ns-1").unwrap();
+    // Subscribe discovers the change first: changed=true, exactly 1 event.
+    let sub = h
+        .ok(
+            "/files/subscribe",
+            json!({"path": "", "cursor": EMPTY_TREE_CURSOR, "wait_ms": 0}),
+        )
+        .await;
+    assert_eq!(sub["changed"], true);
+    assert_eq!(h.file_changed_events().len(), 1);
+    let cursor1 = h.files_root_cursor();
+    assert_ne!(cursor1, EMPTY_TREE_CURSOR);
+    // A tick afterwards writes nothing for the same change.
+    h.state.observe_files_root_once();
+    assert_eq!(
+        h.file_changed_events().len(),
+        1,
+        "no duplicate event from the tick"
+    );
+    assert_eq!(h.files_root_cursor(), cursor1);
+    // Long-poll subscribe with the current cursor: waits,
+    // sees nothing new, writes no duplicate event.
+    let waited = h
+        .ok(
+            "/files/subscribe",
+            json!({"path": "", "cursor": cursor1, "wait_ms": 200}),
+        )
+        .await;
+    assert_eq!(waited["changed"], false);
+    assert_eq!(waited["cursor"], cursor1);
+    assert_eq!(
+        h.file_changed_events().len(),
+        1,
+        "no duplicate event from the long-poll subscribe"
+    );
+}
+
+/// N9 (NS-3, Q-NS-11 — the lock): disconnecting
+/// files-root stops the tick observation but not the
+/// subscribe. Disconnect and reconnect use the real
+/// product routes. Reconnect restores the tick.
+#[tokio::test]
+async fn test_n9_disconnect_stops_tick_not_subscribe() {
+    let h = Harness::serve().await;
+    h.state.observe_files_root_once();
+    assert_eq!(h.files_root_cursor(), EMPTY_TREE_CURSOR);
+    // Disconnect via the real route.
+    let disconnected = h
+        .ok("/sources/files-root/disconnect", json!({}))
+        .await;
+    assert_eq!(disconnected["status"], "disconnected");
+    // Change + tick while disconnected: no event, cursor does not move.
+    std::fs::write(h.dir.join("files").join("probe.txt"), "hello ns-1").unwrap();
+    h.state.observe_files_root_once();
+    assert!(
+        h.file_changed_events().is_empty(),
+        "tick is stopped while disconnected"
+    );
+    assert_eq!(
+        h.files_root_cursor(),
+        EMPTY_TREE_CURSOR,
+        "cursor does not advance while disconnected"
+    );
+    // Subscribe still observes the same change (foreground read).
+    let sub = h
+        .ok(
+            "/files/subscribe",
+            json!({"path": "", "cursor": EMPTY_TREE_CURSOR, "wait_ms": 0}),
+        )
+        .await;
+    assert_eq!(sub["changed"], true);
+    assert_eq!(
+        h.file_changed_events().len(),
+        1,
+        "subscribe records the change"
+    );
+    let cursor1 = h.files_root_cursor();
+    assert_ne!(cursor1, EMPTY_TREE_CURSOR);
+    // A tick while still disconnected still writes nothing.
+    h.state.observe_files_root_once();
+    assert_eq!(
+        h.file_changed_events().len(),
+        1,
+        "still stopped while disconnected"
+    );
+    // Reconnect via the real route: the tick resumes.
+    let reconnected = h.ok("/sources/files-root/reconnect", json!({})).await;
+    assert_eq!(reconnected["status"], "active");
+    std::fs::write(h.dir.join("files").join("probe2.txt"), "hello ns-2").unwrap();
+    h.state.observe_files_root_once();
+    let events = h.file_changed_events();
+    assert_eq!(events.len(), 2, "tick resumes after reconnect");
+    assert_eq!(events[1]["path_hash"], PROBE2_PATH_HASH);
+    assert_eq!(events[1]["old_cursor"], cursor1);
+}
+
+/// N10 (NS-3, Q-NS-12 — the lock): with the switch
+/// off the tick does not observe — not even the
+/// baseline — but subscribe still does. Both off
+/// spellings ("0" and "false") are covered. The
+/// default-on case needs no new test: N1 already
+/// proves the tick records with no var set.
+#[tokio::test]
+async fn test_n10_switch_off_stops_tick_not_subscribe() {
+    let dir = temp_dir("ns3-n10");
+    std::fs::create_dir_all(dir.join("files")).unwrap();
+    let state = build_state_with_switch(&dir, "0");
+    let h = Harness::serve_on(dir, state).await;
+    // Even the baseline tick does not run: cursor stays at the seed "".
+    h.state.observe_files_root_once();
+    assert_eq!(h.files_root_cursor(), "", "no baseline while switched off");
+    assert!(h.file_changed_events().is_empty());
+    std::fs::write(h.dir.join("files").join("probe.txt"), "hello ns-1").unwrap();
+    h.state.observe_files_root_once();
+    assert!(
+        h.file_changed_events().is_empty(),
+        "tick is stopped while switched off"
+    );
+    assert_eq!(h.files_root_cursor(), "", "cursor does not advance");
+    // Subscribe still observes the change (foreground read).
+    // Note: this is the FIRST observation (the switched-off
+    // ticks never built a baseline), so — exactly like a
+    // first tick or a first subscribe — it only builds the
+    // baseline: changed=true with the entries, no event
+    // yet, root cursor advances to the current tree.
+    let sub = h
+        .ok(
+            "/files/subscribe",
+            json!({"path": "", "cursor": "", "wait_ms": 0}),
+        )
+        .await;
+    assert_eq!(sub["changed"], true);
+    assert!(
+        h.file_changed_events().is_empty(),
+        "first observation only builds the baseline"
+    );
+    let cursor1 = h.files_root_cursor();
+    assert_ne!(cursor1, "", "subscribe advances the cursor");
+    // A tick while still switched off still writes nothing.
+    h.state.observe_files_root_once();
+    assert!(
+        h.file_changed_events().is_empty(),
+        "still stopped while switched off"
+    );
+    assert_eq!(h.files_root_cursor(), cursor1);
+    // A further change IS recorded by the next subscribe:
+    // the baseline now exists, so the subscribe's own
+    // observation diffs and writes exactly one event.
+    std::fs::write(h.dir.join("files").join("probe2.txt"), "hello ns-2").unwrap();
+    let sub2 = h
+        .ok(
+            "/files/subscribe",
+            json!({"path": "", "cursor": cursor1, "wait_ms": 0}),
+        )
+        .await;
+    assert_eq!(sub2["changed"], true);
+    let events = h.file_changed_events();
+    assert_eq!(
+        events.len(),
+        1,
+        "subscribe records the post-baseline change"
+    );
+    assert_eq!(events[0]["path_hash"], PROBE2_PATH_HASH);
+    assert_eq!(events[0]["old_cursor"], cursor1);
+    // And the tick still writes nothing for it.
+    h.state.observe_files_root_once();
+    assert_eq!(
+        h.file_changed_events().len(),
+        1,
+        "still stopped while switched off"
+    );
+    // The "false" spelling switches off too (direct state, no HTTP needed).
+    let dir2 = temp_dir("ns3-n10-false");
+    std::fs::create_dir_all(dir2.join("files")).unwrap();
+    let state2 = build_state_with_switch(&dir2, "false");
+    std::fs::write(dir2.join("files").join("probe.txt"), "hello ns-1").unwrap();
+    state2.observe_files_root_once();
+    assert!(
+        direct_file_changed_events(&dir2).is_empty(),
+        "\"false\" switches off too"
+    );
+    assert_eq!(
+        direct_files_root_cursor(&dir2),
+        "",
+        "no baseline while switched off"
+    );
 }

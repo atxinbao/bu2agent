@@ -353,6 +353,42 @@ pub(crate) fn diff_trees(old: &[FileEntryDto], new: &[FileEntryDto]) -> Vec<Stri
     out
 }
 
+/// NS-3 (Q-NS-11, settled): whether the files-root
+/// source is disconnected — the first execution point
+/// disconnect ever had (D1-4 disconnect only flipped
+/// the flag). Mirrors `calendar_source_disconnected`
+/// and `contacts_source_disconnected`: read the SQLite
+/// row, disconnected iff `status == "disconnected"`
+/// (the seed writes "active", disconnect writes
+/// "disconnected" — the vocabulary is exactly these
+/// two values, so this is the same as `!= "active"`
+/// for an existing row). A missing row or a read
+/// failure also stops the tick observation (Q-NS-18:
+/// fail closed with a warning, next tick retries);
+/// the subscribe path never calls this — a foreground
+/// subscribe is the user's own read, not background
+/// work. Only `observe_files_root_once` calls this.
+pub(crate) fn files_root_disconnected(state: &AppState) -> bool {
+    let Some(sqlite) = &state.sqlite else {
+        return true;
+    };
+    let Ok(conn) = sqlite.lock() else {
+        eprintln!("warning: NS-3 file observation skipped: sqlite lock");
+        return true;
+    };
+    match sqlite_store::get_source(&conn, "files-root") {
+        Ok(Some(row)) => row.status == "disconnected",
+        Ok(None) => {
+            eprintln!("warning: NS-3 file observation skipped: no files-root row");
+            true
+        }
+        Err(detail) => {
+            eprintln!("warning: NS-3 file observation skipped: {detail}");
+            true
+        }
+    }
+}
+
 /// D1-4 (Q-D1-44): what `files_subscribe` observed, made
 /// durable. The in-memory last tree is the diff baseline;
 /// the durable record is one `file.changed` event per
@@ -367,7 +403,14 @@ pub(crate) fn diff_trees(old: &[FileEntryDto], new: &[FileEntryDto]) -> Vec<Stri
 /// baseline and does NOT backfill changes made while
 /// down; the persisted `files-root` cursor holds only
 /// the tree hash, never the tree, so no diff against
-/// the pre-restart tree is possible. The file source
+/// the pre-restart tree is possible.
+/// NS-3 (Q-NS-09, settled): the tick and the subscribe
+/// share this one in-memory baseline (per path) — there
+/// is no per-subscriber baseline. A subscriber's
+/// `changed` therefore means "changed since the server
+/// last observed the tree (by tick or by any
+/// subscribe)", not "changed since this subscriber
+/// last subscribed". The file source
 /// row's `cursor` tracks the root tree only; subtree
 /// observations still emit events and advance the
 /// `files-watcher` cursor. Best-effort when SQLite is
