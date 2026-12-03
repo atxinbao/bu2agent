@@ -2688,10 +2688,19 @@ impl AppState {
     /// a failed observation cannot short-circuit the
     /// tick). Root path is always `""` (Q-NS-04); the
     /// first call only builds the baseline, exactly
-    /// like a first subscribe (no backfill — that is
-    /// NS-2). SQLite-only, under the same guard as
-    /// `deliver_pending_outbox` (Q-NS-17): JSONL mode
-    /// skips silently. Reuses `collect_tree` +
+    /// like a first subscribe. NS-2 (Q-NS-05, Q-NS-07,
+    /// settled): the in-memory baseline `files_last_tree`
+    /// is per-process and empties on restart, so the
+    /// first tick after a restart rebuilds it and does
+    /// NOT backfill changes made while down — downtime
+    /// changes stay silent. The persisted `files-root`
+    /// cursor stores only the tree hash, never the tree,
+    /// so there is nothing to diff against. The first
+    /// tick runs at the first 10 s boundary after
+    /// startup (the sweeper sleeps first); there is no
+    /// observe-on-startup step. SQLite-only, under the
+    /// same guard as `deliver_pending_outbox` (Q-NS-17):
+    /// JSONL mode skips silently. Reuses `collect_tree` +
     /// `tree_cursor` + `note_tree_observation`, so the
     /// diff, the `file.changed` record path, and the
     /// `files-watcher` cursor are the D1-4 ones.

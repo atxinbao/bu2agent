@@ -1,6 +1,19 @@
 //! NS-1 tests (plan §2, N1–N4): the sweeper tick
 //! observes the files root — no subscription needed.
 //!
+//! NS-2 tests (plan §3, N5–N7): restart and backfill
+//! semantics — a restart rebuilds the in-memory
+//! baseline, never backfills downtime changes
+//! (Q-NS-05), and the first tick after startup rides
+//! the first 10 s sweeper boundary (Q-NS-07, cold
+//! start). A "restart" here is a second `AppState`
+//! built on the same directory: `files_last_tree` is
+//! per-instance memory, and the second
+//! `sqlite_import_and_switch` on the same DB is a
+//! no-op (import already done, seed first-write-wins),
+//! so no HTTP server is needed and there is no old
+//! server task to abort.
+//!
 //! The step under test is `AppState::observe_files_root_once`
 //! (the same function the 10 s sweeper tick calls after
 //! Outbox delivery). Tests drive it directly — no
@@ -30,6 +43,11 @@ const EMPTY_TREE_CURSOR: &str =
 /// file, computed independently (python3 hashlib).
 const PROBE_PATH_HASH: &str =
     "a4c25c3a462047abd86f67138f5209ad1fa94f6852de8bd8287fd7bd4f218699";
+
+/// sha256("probe2.txt") — the path hash of the second
+/// probe file, computed independently (python3 hashlib).
+const PROBE2_PATH_HASH: &str =
+    "97617f50c3b81f1ad2ca62016732a7695e0d6e4b74da6c09b756fd6e9f1293d0";
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -305,4 +323,166 @@ async fn test_n4_observation_failure_does_not_affect_outbox() {
         1,
         "delivery left file events alone"
     );
+}
+
+/// Direct-state reads for the restart tests (N5–N7):
+/// no HTTP server is started, so there is no old server
+/// task to abort — a "restart" is just a second
+/// `AppState` built on the same directory, after the
+/// first one is dropped.
+fn open_conn(dir: &Path) -> rusqlite::Connection {
+    let conn = sqlite_store::open_db(&dir.join("gateway.sqlite3")).expect("open db");
+    conn.busy_timeout(Duration::from_secs(5))
+        .expect("busy timeout");
+    conn
+}
+
+fn direct_file_changed_events(dir: &Path) -> Vec<Value> {
+    let conn = open_conn(dir);
+    sqlite_store::list_events(&conn)
+        .unwrap()
+        .iter()
+        .filter(|e| e.event_type == "file.changed")
+        .map(|e| serde_json::from_str(&e.payload_json).unwrap())
+        .collect()
+}
+
+fn direct_files_root_cursor(dir: &Path) -> String {
+    let conn = open_conn(dir);
+    sqlite_store::list_sources(&conn)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.source_id == "files-root")
+        .expect("files-root row must exist")
+        .cursor
+}
+
+fn direct_watcher_cursor(dir: &Path) -> i64 {
+    let conn = open_conn(dir);
+    sqlite_store::list_event_cursors(&conn)
+        .unwrap()
+        .into_iter()
+        .find(|c| c.consumer_name == "files-watcher")
+        .expect("files-watcher cursor must exist")
+        .last_event_id
+}
+
+/// N5 (NS-2, Q-NS-05/Q-NS-07): a restart writes no
+/// events — the new process's first tick only rebuilds
+/// the baseline, and the root cursor stays at the
+/// current tree cursor.
+#[tokio::test]
+async fn test_n5_restart_first_tick_writes_no_events() {
+    let dir = temp_dir("ns2-n5");
+    std::fs::create_dir_all(dir.join("files")).unwrap();
+    let state1 = build_sqlite_state(&dir);
+    state1.observe_files_root_once();
+    assert!(direct_file_changed_events(&dir).is_empty());
+    assert_eq!(direct_files_root_cursor(&dir), EMPTY_TREE_CURSOR);
+    // Simulate the gateway process exiting.
+    drop(state1);
+    let state2 = build_sqlite_state(&dir);
+    state2.observe_files_root_once();
+    assert!(
+        direct_file_changed_events(&dir).is_empty(),
+        "a restart writes no events"
+    );
+    assert_eq!(
+        direct_files_root_cursor(&dir),
+        EMPTY_TREE_CURSOR,
+        "cursor stays at the current (empty) tree"
+    );
+}
+
+/// N6 (NS-2): the cursor does not regress across a
+/// restart and the event count is unchanged — the new
+/// process's first tick rebuilds the baseline from the
+/// current tree without replaying the pre-restart
+/// change.
+#[tokio::test]
+async fn test_n6_restart_keeps_cursor_and_event_count() {
+    let dir = temp_dir("ns2-n6");
+    std::fs::create_dir_all(dir.join("files")).unwrap();
+    let state1 = build_sqlite_state(&dir);
+    state1.observe_files_root_once();
+    std::fs::write(dir.join("files").join("probe.txt"), "hello ns-1").unwrap();
+    state1.observe_files_root_once();
+    let events = direct_file_changed_events(&dir);
+    assert_eq!(events.len(), 1, "one changed file, one event");
+    assert_eq!(events[0]["path_hash"], PROBE_PATH_HASH);
+    let cursor1 = direct_files_root_cursor(&dir);
+    assert_eq!(events[0]["new_cursor"], cursor1);
+    assert_ne!(cursor1, EMPTY_TREE_CURSOR);
+    let watcher1 = direct_watcher_cursor(&dir);
+    // Simulate the gateway process exiting; nothing
+    // changes while it is down.
+    drop(state1);
+    let state2 = build_sqlite_state(&dir);
+    state2.observe_files_root_once();
+    assert_eq!(
+        direct_file_changed_events(&dir).len(),
+        1,
+        "no duplicate event after restart"
+    );
+    assert_eq!(
+        direct_files_root_cursor(&dir),
+        cursor1,
+        "cursor does not regress"
+    );
+    assert_eq!(
+        direct_watcher_cursor(&dir),
+        watcher1,
+        "watcher cursor unchanged"
+    );
+    // The rebuilt baseline is live: a change made after
+    // the restart is recorded exactly once, against the
+    // rebuilt baseline.
+    std::fs::write(dir.join("files").join("probe2.txt"), "hello ns-2").unwrap();
+    state2.observe_files_root_once();
+    let events = direct_file_changed_events(&dir);
+    assert_eq!(events.len(), 2, "one event for the post-restart change");
+    assert_eq!(events[1]["path_hash"], PROBE2_PATH_HASH);
+    assert_eq!(events[1]["old_cursor"], cursor1);
+}
+
+/// N7 (NS-2, Q-NS-05 — the lock): a change made while
+/// the gateway is down is NOT backfilled. The new
+/// process's first tick rebuilds the baseline from the
+/// current tree (root cursor advances to it) and writes
+/// no event for the downtime change.
+#[tokio::test]
+async fn test_n7_downtime_change_is_not_backfilled() {
+    let dir = temp_dir("ns2-n7");
+    std::fs::create_dir_all(dir.join("files")).unwrap();
+    let state1 = build_sqlite_state(&dir);
+    state1.observe_files_root_once();
+    assert_eq!(direct_files_root_cursor(&dir), EMPTY_TREE_CURSOR);
+    // Simulate the gateway process exiting.
+    drop(state1);
+    // Downtime change: written while no gateway runs.
+    std::fs::write(dir.join("files").join("probe.txt"), "hello ns-1").unwrap();
+    let state2 = build_sqlite_state(&dir);
+    state2.observe_files_root_once();
+    assert!(
+        direct_file_changed_events(&dir).is_empty(),
+        "no backfill for the downtime change"
+    );
+    let cursor_after = direct_files_root_cursor(&dir);
+    assert_ne!(
+        cursor_after, EMPTY_TREE_CURSOR,
+        "root cursor advances to the current tree"
+    );
+    // The rebuilt baseline is live: a further change is
+    // recorded exactly once, against the new baseline —
+    // the downtime change stays silently absorbed.
+    std::fs::write(dir.join("files").join("probe2.txt"), "hello ns-2").unwrap();
+    state2.observe_files_root_once();
+    let events = direct_file_changed_events(&dir);
+    assert_eq!(
+        events.len(),
+        1,
+        "one event for the post-restart change, none for downtime"
+    );
+    assert_eq!(events[0]["path_hash"], PROBE2_PATH_HASH);
+    assert_eq!(events[0]["old_cursor"], cursor_after);
 }

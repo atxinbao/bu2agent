@@ -360,10 +360,16 @@ pub(crate) fn diff_trees(old: &[FileEntryDto], new: &[FileEntryDto]) -> Vec<Stri
 /// content) plus the `files-watcher` cursor advance — all
 /// in one SQLite transaction (see
 /// `record_file_changes`). The first observation for a
-/// path only establishes the baseline (no events), so a
-/// restart re-establishes it instead of replaying. The
-/// file source row's `cursor` tracks the root tree only;
-/// subtree observations still emit events and advance the
+/// path only establishes the baseline (no events).
+/// NS-2 (Q-NS-05, Q-NS-07, settled): the baseline is
+/// per-process memory — a restart empties it, so the
+/// first observation after a restart re-establishes the
+/// baseline and does NOT backfill changes made while
+/// down; the persisted `files-root` cursor holds only
+/// the tree hash, never the tree, so no diff against
+/// the pre-restart tree is possible. The file source
+/// row's `cursor` tracks the root tree only; subtree
+/// observations still emit events and advance the
 /// `files-watcher` cursor. Best-effort when SQLite is
 /// absent or broken: the subscribe response is unaffected.
 pub(crate) fn note_tree_observation(state: &AppState, path: &str, entries: &[FileEntryDto], cursor: &str) {
