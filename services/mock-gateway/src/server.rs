@@ -369,6 +369,16 @@ pub struct AppState {
     /// bool, not an Arc: the value is fixed for the
     /// process lifetime.
     pub(crate) background_observe: bool,
+    /// NS-4 (§5.3, settled): the per-tick
+    /// `collect_tree` time budget in milliseconds, read
+    /// once at construction from
+    /// `MOCK_FILES_COLLECT_TIMEOUT_MS` (default 5000;
+    /// unparsable values fall back to the default). A
+    /// plain u64, not an Arc: the value is fixed for
+    /// the process lifetime. 0 means any collection
+    /// trips the limit (used by tests to force the
+    /// skip deterministically).
+    pub(crate) files_collect_timeout_ms: u64,
     pub(crate) locations: Arc<Mutex<HashMap<String, Location>>>,
     pub(crate) next_location_id: Arc<Mutex<u64>>,
     location_state_path: Option<PathBuf>,
@@ -485,6 +495,26 @@ pub(crate) fn background_observe_from_env() -> bool {
         Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false"),
         Err(_) => true,
     }
+}
+
+/// NS-4 (§5.3, settled): the per-tick `collect_tree`
+/// time budget in milliseconds, read once at
+/// construction. `MOCK_FILES_COLLECT_TIMEOUT_MS`
+/// overrides the 5000 ms default; an unparsable value
+/// falls back to the default. Read in
+/// `with_files_root_and_approvals` — the single funnel
+/// constructor — so the production gateway (via
+/// `from_deepseek_config`) and the test harnesses all
+/// get the value from the same place. 5 s is a local
+/// definition, kept after measurement (see the NS-4
+/// commit message): collect + cursor stays under
+/// 400 ms even on a 20,000-file tree, so the limit
+/// only trips on a pathological tree.
+pub(crate) fn files_collect_timeout_from_env() -> u64 {
+    std::env::var("MOCK_FILES_COLLECT_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(5000)
 }
 
 impl AppState {
@@ -830,6 +860,7 @@ impl AppState {
             source_registry: crate::source_registry::SourceRegistry::new(),
             files_last_tree: Arc::new(Mutex::new(HashMap::new())),
             background_observe: background_observe_from_env(),
+            files_collect_timeout_ms: files_collect_timeout_from_env(),
             project_state_path: None,
             locations: Arc::new(Mutex::new(HashMap::new())),
             next_location_id: Arc::new(Mutex::new(1)),
@@ -2737,7 +2768,17 @@ impl AppState {
     /// JSONL mode skips silently. Reuses `collect_tree` +
     /// `tree_cursor` + `note_tree_observation`, so the
     /// diff, the `file.changed` record path, and the
-    /// `files-watcher` cursor are the D1-4 ones.
+    /// `files-watcher` cursor are the D1-4 ones. NS-4
+    /// (§5.3, settled): if the `collect_tree` walk
+    /// itself takes longer than
+    /// `files_collect_timeout_ms` (default 5000 ms,
+    /// `MOCK_FILES_COLLECT_TIMEOUT_MS`), this tick
+    /// skips the observation — one warning, no events,
+    /// no baseline advance — and the next tick retries.
+    /// The skip only ever delays recording by one tick;
+    /// it never loses the change, because the baseline
+    /// is untouched. The timeout is a tick rule only:
+    /// a foreground subscribe never checks it.
     pub fn observe_files_root_once(&self) {
         if self.sqlite_mode() != StateBackend::Sqlite || self.sqlite_is_broken() {
             return;
@@ -2748,10 +2789,19 @@ impl AppState {
         if crate::routes_files::files_root_disconnected(self) {
             return;
         }
+        let started = std::time::Instant::now();
         let Ok(entries) = crate::routes_files::collect_tree(&self.files_root, "", 32) else {
             eprintln!("warning: NS-1 file observation failed: collect tree");
             return;
         };
+        let elapsed = started.elapsed();
+        if elapsed > std::time::Duration::from_millis(self.files_collect_timeout_ms) {
+            eprintln!(
+                "warning: NS-4 file observation skipped: collect tree took {elapsed:?} (limit {} ms)",
+                self.files_collect_timeout_ms
+            );
+            return;
+        }
         let cursor = crate::routes_files::tree_cursor(&entries);
         crate::routes_files::note_tree_observation(self, "", &entries, &cursor);
     }

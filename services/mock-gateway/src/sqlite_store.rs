@@ -1979,6 +1979,31 @@ pub fn update_source_cursor(
 /// highest event id written, so a restart neither replays
 /// consumed changes nor loses the cursor. No changes
 /// means no writes at all. Returns the event ids written.
+/// NS-4 (Q-NS-13, settled): one observation writes at
+/// most `MAX_FILE_CHANGED_PER_TICK` path events; when
+/// the change set is larger, the first 500 path events
+/// are written plus one `file.changed_overflow`
+/// aggregate event (payload `{overflow_count,
+/// old_cursor, new_cursor}` — no paths listed), and
+/// the cursor still advances to `new_cursor` in the
+/// same transaction, so the excess changes are never
+/// re-reported by a later observation. The overflow
+/// event is filed under the source itself —
+/// aggregate ("file", "files-root") — because it has
+/// no single path, and its id counts toward the
+/// `files-watcher` advance. The cap bounds one
+/// observation's output; it is not a per-path dedup —
+/// the same path changing in consecutive observations
+/// still writes one event per observation (no
+/// debounce, §5.2). `file.changed` and
+/// `file.changed_overflow` events are kept permanently
+/// — no trimming, no retention job (Q-NS-15).
+/// 500 is a local definition, kept after measurement
+/// (see the NS-4 commit message): a capped tick costs
+/// ~100–170 ms even on a 5,000-file tree, while an
+/// uncapped one grows linearly with the change set.
+pub const MAX_FILE_CHANGED_PER_TICK: usize = 500;
+
 pub fn record_file_changes(
     conn: &mut Connection,
     source_id: &str,
@@ -1993,7 +2018,8 @@ pub fn record_file_changes(
     let tx = conn.transaction().map_err(err)?;
     let now = now_ms() as i64;
     let mut ids: Vec<i64> = Vec::new();
-    for path_hash in path_hashes {
+    let overflow = path_hashes.len().saturating_sub(MAX_FILE_CHANGED_PER_TICK);
+    for path_hash in path_hashes.iter().take(MAX_FILE_CHANGED_PER_TICK) {
         let payload = canonical_json(&serde_json::json!({
             "path_hash": path_hash,
             "old_cursor": old_cursor,
@@ -2004,6 +2030,24 @@ pub fn record_file_changes(
             "file",
             path_hash,
             "file.changed",
+            &payload,
+            origin_device_id,
+            now,
+            1,
+        )?;
+        ids.push(id);
+    }
+    if overflow > 0 {
+        let payload = canonical_json(&serde_json::json!({
+            "overflow_count": overflow,
+            "old_cursor": old_cursor,
+            "new_cursor": new_cursor,
+        }));
+        let id = append_event(
+            &tx,
+            "file",
+            "files-root",
+            "file.changed_overflow",
             &payload,
             origin_device_id,
             now,
@@ -2393,9 +2437,12 @@ pub fn next_mandate_number(conn: &Connection) -> Result<u64, String> {
 /// type that needs a field not listed here must add it
 /// here (and say why) instead of routing around the
 /// helper. `file.changed` passes unchanged in practice
-/// — its three fields are all on the list — and the
-/// tests lock that in, so the choke point cannot
-/// silently mangle an existing payload.
+/// — its three fields are all on the list — and so does
+/// `file.changed_overflow` (NS-4, same three-field
+/// shape with `overflow_count` in place of
+/// `path_hash`), and the tests lock both in, so the
+/// choke point cannot silently mangle an existing
+/// payload.
 const ROW_SERIALIZATION_KINDS: &[&str] = &[
     "execution",
     "effect",
@@ -2439,6 +2486,13 @@ const REDACTED_PAYLOAD_FIELDS: &[&str] = &[
     "skipped_count",
     "total_count",
     "count",
+    // NS-4 `file.changed_overflow` field (each added
+    // with its reason, per this helper's own rule):
+    // `overflow_count` — how many path events the
+    // per-observation cap cut, a count only, like
+    // `count`: the overflow is auditable for size
+    // without naming any path.
+    "overflow_count",
     "cursor",
     "old_cursor",
     "new_cursor",
@@ -3424,8 +3478,12 @@ pub fn list_events_for(
 /// source rows with `cursor` excluded on both sides. The
 /// durable record of the cursor is the `files-watcher`
 /// event_cursors row plus the `file.changed` events
-/// themselves. `event_cursors` cannot be folded the same
-/// way — a cursor event per advance would be self-referential
+/// themselves. `file.changed_overflow` (NS-4, Q-NS-13)
+/// is the same kind of audit-only event, not a source
+/// event: it carries the overflow count and its own
+/// old/new cursor, and the `files-watcher` advance
+/// covers its id too. `event_cursors` cannot be folded
+/// the same way — a cursor event per advance would be self-referential
 /// (each advance creates a higher-id event, so the cursor
 /// could never catch up) — so the check for cursors is a
 /// reference invariant instead: every cursor's `last_event_id`
@@ -9305,6 +9363,30 @@ mod tests {
             "new_cursor": "c1",
         }));
         assert_eq!(redact_event_payload("file", &raw), raw);
+    }
+
+    #[test]
+    fn redact_keeps_file_changed_overflow_unchanged() {
+        // NS-4: the overflow payload's three fields are
+        // all on the whitelist (`overflow_count` is a
+        // count only, like `count`), so the canonical
+        // re-serialization must equal the canonical
+        // input — and a smuggled path field must still
+        // be dropped, so an overflow payload can never
+        // carry a path through the choke point.
+        let raw = canonical_json(&serde_json::json!({
+            "overflow_count": 100,
+            "old_cursor": "c0",
+            "new_cursor": "c1",
+        }));
+        assert_eq!(redact_event_payload("file", &raw), raw);
+        let smuggled = canonical_json(&serde_json::json!({
+            "overflow_count": 100,
+            "old_cursor": "c0",
+            "new_cursor": "c1",
+            "path": "secret.txt",
+        }));
+        assert_eq!(redact_event_payload("file", &smuggled), raw);
     }
 
     #[test]

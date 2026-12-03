@@ -379,6 +379,19 @@ fn direct_file_changed_events(dir: &Path) -> Vec<Value> {
         .collect()
 }
 
+/// NS-4: direct-state reads of `file.changed_overflow`
+/// payloads (same shape as the file.changed reader
+/// above).
+fn direct_overflow_events(dir: &Path) -> Vec<Value> {
+    let conn = open_conn(dir);
+    sqlite_store::list_events(&conn)
+        .unwrap()
+        .iter()
+        .filter(|e| e.event_type == "file.changed_overflow")
+        .map(|e| serde_json::from_str(&e.payload_json).unwrap())
+        .collect()
+}
+
 fn direct_files_root_cursor(dir: &Path) -> String {
     let conn = open_conn(dir);
     sqlite_store::list_sources(&conn)
@@ -519,21 +532,36 @@ async fn test_n7_downtime_change_is_not_backfilled() {
     assert_eq!(events[0]["old_cursor"], cursor_after);
 }
 
-/// Build a state with `MOCK_FILES_BACKGROUND_OBSERVE`
-/// set to `value`, restoring the previous value before
-/// returning. Holds STATE_BUILD_LOCK across the whole
-/// set → build → restore, so no other test can build a
-/// state while the var is in force.
-fn build_state_with_switch(dir: &Path, value: &str) -> AppState {
+/// Build a state with one env var set to `value`,
+/// restoring the previous value before returning.
+/// Holds STATE_BUILD_LOCK across the whole set →
+/// build → restore, so no other test can build a
+/// state while the var is in force. (NS-3 introduced
+/// this for the background-observe switch; NS-4
+/// reuses it for the collect timeout.)
+fn build_state_with_env_var(dir: &Path, key: &str, value: &str) -> AppState {
     let _guard = STATE_BUILD_LOCK.lock().unwrap();
-    let prev = std::env::var_os("MOCK_FILES_BACKGROUND_OBSERVE");
-    std::env::set_var("MOCK_FILES_BACKGROUND_OBSERVE", value);
+    let prev = std::env::var_os(key);
+    std::env::set_var(key, value);
     let state = build_sqlite_state_inner(dir);
     match prev {
-        Some(v) => std::env::set_var("MOCK_FILES_BACKGROUND_OBSERVE", v),
-        None => std::env::remove_var("MOCK_FILES_BACKGROUND_OBSERVE"),
+        Some(v) => std::env::set_var(key, v),
+        None => std::env::remove_var(key),
     }
     state
+}
+
+/// Build a state with `MOCK_FILES_BACKGROUND_OBSERVE`
+/// set to `value`, restoring the previous value before
+/// returning.
+fn build_state_with_switch(dir: &Path, value: &str) -> AppState {
+    build_state_with_env_var(dir, "MOCK_FILES_BACKGROUND_OBSERVE", value)
+}
+
+/// NS-4: build a state with the collect timeout
+/// (`MOCK_FILES_COLLECT_TIMEOUT_MS`) set to `value`.
+fn build_state_with_timeout(dir: &Path, value: &str) -> AppState {
+    build_state_with_env_var(dir, "MOCK_FILES_COLLECT_TIMEOUT_MS", value)
 }
 
 /// N8 (NS-3, Q-NS-09): the shared baseline works from
@@ -734,4 +762,209 @@ async fn test_n10_switch_off_stops_tick_not_subscribe() {
         "",
         "no baseline while switched off"
     );
+}
+
+/// NS-4 path hashes for the cap tests, computed
+/// independently (python3 hashlib), never copied from
+/// code output. A capped 600-file tick keeps the first
+/// 500 sorted paths (diff order is sorted) and cuts
+/// the last 100:
+/// sha256("f000.txt") / sha256("f499.txt") — the first
+/// and last kept hashes.
+const NS4_FIRST_KEPT_HASH: &str =
+    "449c49c22a35865764ca2c2623f06d174db5f8657ce84dbb38c8cbcfa5d9c60b";
+const NS4_LAST_KEPT_HASH: &str =
+    "a18aec6981fff606f48bf46ddca50a3acd8c694ff461f2fc4f5f6686805e824d";
+/// sha256("f500.txt") / sha256("f599.txt") — the first
+/// and last cut hashes.
+const NS4_FIRST_CUT_HASH: &str =
+    "45bf0e7e20890065aa925172e14ec9851d73eb86e8103a96bb109506d7ff20b4";
+const NS4_LAST_CUT_HASH: &str =
+    "3c44d5b872995e6db29e39f093f605f3325f07fe2c570fc17482a99badd18238";
+
+/// Write `n` small files (`f000.txt` …) into `dir`'s
+/// files root, fast: one small write per file, no
+/// per-file sync.
+fn write_numbered_files(dir: &Path, n: usize) {
+    for i in 0..n {
+        std::fs::write(
+            dir.join("files").join(format!("f{i:03}.txt")),
+            "hello ns-4",
+        )
+        .unwrap();
+    }
+}
+
+/// N11 (NS-4, Q-NS-13 — the lock): one tick writes at
+/// most 500 `file.changed` events; a 600-file change
+/// writes exactly 500 path events + exactly 1
+/// `file.changed_overflow` event (overflow_count 100,
+/// no paths listed), the cursor still advances to the
+/// current tree, and a no-change tick after it writes
+/// nothing (no replay of the capped change set).
+#[tokio::test]
+async fn test_n11_tick_caps_at_500_with_overflow_event() {
+    let dir = temp_dir("ns4-n11");
+    std::fs::create_dir_all(dir.join("files")).unwrap();
+    let state = build_sqlite_state(&dir);
+    state.observe_files_root_once();
+    assert_eq!(direct_files_root_cursor(&dir), EMPTY_TREE_CURSOR);
+    write_numbered_files(&dir, 600);
+    state.observe_files_root_once();
+    // Exactly 500 path events: the first 500 sorted
+    // paths, locked by the independently computed
+    // boundary hashes.
+    let events = direct_file_changed_events(&dir);
+    assert_eq!(events.len(), 500, "cap: exactly 500 path events");
+    let written: std::collections::HashSet<&str> = events
+        .iter()
+        .map(|e| e["path_hash"].as_str().unwrap())
+        .collect();
+    assert!(written.contains(NS4_FIRST_KEPT_HASH), "f000.txt kept");
+    assert!(written.contains(NS4_LAST_KEPT_HASH), "f499.txt kept");
+    assert!(!written.contains(NS4_FIRST_CUT_HASH), "f500.txt cut");
+    assert!(!written.contains(NS4_LAST_CUT_HASH), "f599.txt cut");
+    let kept: std::collections::HashSet<String> = (0..500)
+        .map(|i| sqlite_store::sha256_hex(format!("f{i:03}.txt").as_bytes()))
+        .collect();
+    let written_owned: std::collections::HashSet<String> =
+        written.into_iter().map(str::to_string).collect();
+    assert_eq!(
+        written_owned, kept,
+        "the cap keeps exactly the first 500 sorted paths"
+    );
+    for e in &events {
+        assert_eq!(e["old_cursor"], EMPTY_TREE_CURSOR);
+    }
+    // Exactly one overflow event: count 100, the same
+    // cursor transition, and nothing else — no paths.
+    let overflow = direct_overflow_events(&dir);
+    assert_eq!(overflow.len(), 1, "exactly one overflow event");
+    assert_eq!(overflow[0]["overflow_count"].as_i64(), Some(100));
+    assert_eq!(overflow[0]["old_cursor"], EMPTY_TREE_CURSOR);
+    let cursor1 = direct_files_root_cursor(&dir);
+    assert_eq!(overflow[0]["new_cursor"], cursor1);
+    assert_ne!(cursor1, EMPTY_TREE_CURSOR);
+    let keys: std::collections::HashSet<&str> = overflow[0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        std::collections::HashSet::from(["overflow_count", "old_cursor", "new_cursor"]),
+        "overflow payload lists no path"
+    );
+    for e in &events {
+        assert_eq!(e["new_cursor"], cursor1);
+    }
+    // The overflow event is the last one written, and
+    // the files-watcher cursor advanced to it.
+    let conn = open_conn(&dir);
+    let all = sqlite_store::list_events(&conn).unwrap();
+    let max_id = all.iter().map(|e| e.id).max().unwrap();
+    let overflow_id = all
+        .iter()
+        .find(|e| e.event_type == "file.changed_overflow")
+        .unwrap()
+        .id;
+    assert_eq!(overflow_id, max_id, "overflow is the last event written");
+    assert_eq!(direct_watcher_cursor(&dir), max_id);
+    assert!(
+        sqlite_store::fold_matches_tables(&conn).unwrap(),
+        "fold must hold after the capped tick"
+    );
+    // A no-change tick writes nothing: the cursor
+    // already reached the current tree, so the capped
+    // change set is not re-reported.
+    state.observe_files_root_once();
+    assert_eq!(
+        direct_file_changed_events(&dir).len(),
+        500,
+        "no replay of the capped change set"
+    );
+    assert_eq!(
+        direct_overflow_events(&dir).len(),
+        1,
+        "no second overflow event"
+    );
+    assert_eq!(direct_files_root_cursor(&dir), cursor1);
+}
+
+/// N12 (NS-4, §5.3 — the lock): a tick whose
+/// `collect_tree` exceeds the time budget skips the
+/// observation (no events, no cursor advance, no
+/// baseline), and the next tick with a normal budget
+/// recovers and records the change. The timeout is
+/// forced deterministically with a 0 ms budget — any
+/// collection trips it — via the same env-at-
+/// construction pattern as the NS-3 switch.
+#[tokio::test]
+async fn test_n12_collect_timeout_skips_tick_then_recovers() {
+    let dir = temp_dir("ns4-n12");
+    std::fs::create_dir_all(dir.join("files")).unwrap();
+    let state = build_state_with_timeout(&dir, "0");
+    // Even the baseline tick is skipped: the seed
+    // cursor stays empty.
+    state.observe_files_root_once();
+    assert_eq!(
+        direct_files_root_cursor(&dir),
+        "",
+        "no baseline while timed out"
+    );
+    assert!(direct_file_changed_events(&dir).is_empty());
+    std::fs::write(dir.join("files").join("probe.txt"), "hello ns-4").unwrap();
+    state.observe_files_root_once();
+    assert!(
+        direct_file_changed_events(&dir).is_empty(),
+        "timed-out tick writes nothing"
+    );
+    assert_eq!(
+        direct_files_root_cursor(&dir),
+        "",
+        "cursor does not advance while timed out"
+    );
+    // Recovery: a state with the default budget on the
+    // same dir observes normally — the skipped tick
+    // lost nothing, because the baseline was untouched.
+    drop(state);
+    let state2 = build_sqlite_state(&dir);
+    state2.observe_files_root_once();
+    assert!(
+        direct_file_changed_events(&dir).is_empty(),
+        "recovery tick only rebuilds the baseline"
+    );
+    let cursor_after = direct_files_root_cursor(&dir);
+    assert_ne!(cursor_after, "", "baseline rebuilt after recovery");
+    std::fs::write(dir.join("files").join("probe2.txt"), "hello ns-4").unwrap();
+    state2.observe_files_root_once();
+    let events = direct_file_changed_events(&dir);
+    assert_eq!(events.len(), 1, "the change is recorded after recovery");
+    assert_eq!(events[0]["path_hash"], PROBE2_PATH_HASH);
+    assert_eq!(events[0]["old_cursor"], cursor_after);
+}
+
+/// N13 (NS-4, Q-NS-13 boundary): exactly 500 changed
+/// paths write 500 events and NO overflow event — the
+/// cap is "over 500 overflows", not "at 500 it
+/// overflows".
+#[tokio::test]
+async fn test_n13_exactly_500_changes_write_no_overflow() {
+    let dir = temp_dir("ns4-n13");
+    std::fs::create_dir_all(dir.join("files")).unwrap();
+    let state = build_sqlite_state(&dir);
+    state.observe_files_root_once();
+    write_numbered_files(&dir, 500);
+    state.observe_files_root_once();
+    assert_eq!(
+        direct_file_changed_events(&dir).len(),
+        500,
+        "exactly 500 changes, 500 events"
+    );
+    assert!(
+        direct_overflow_events(&dir).is_empty(),
+        "exactly 500 is not an overflow"
+    );
+    assert_ne!(direct_files_root_cursor(&dir), EMPTY_TREE_CURSOR);
 }
