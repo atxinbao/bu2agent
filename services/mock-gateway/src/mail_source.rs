@@ -14,6 +14,14 @@
 //! validation on a real Mac is the proof, as with the
 //! batch-1 read scripts.
 //!
+//! B2-1 (Task 22 batch 2) adds the read
+//! `MailSource::owner_candidates`: one candidate per
+//! address of every configured account, with a
+//! product-side stable id (`owner-` + 12 hex of
+//! sha256(address) — B2-0 proved AppleScript exposes no
+//! stable account id). No table, no event, no approval,
+//! no Effect: a pure read, same as batch 1.
+//!
 //! The source is a trait so the mechanism can change
 //! without touching routes, clients, or UI:
 //!
@@ -84,6 +92,33 @@ pub struct SetupInfo {
     pub configured: bool,
     pub source: String,
     pub steps: Vec<String>,
+}
+
+/// One owner candidate (B2-1, Q-B2-01 (a)): one address
+/// of one configured Mail.app account. The id is a
+/// product-side alias (see `candidate_id_for`) —
+/// AppleScript exposes no stable account id (B2-0), so
+/// the id is derived from the address itself. `verified`
+/// is false until B2-2 verification. There is no
+/// `account_id`: the probe proved it unreadable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerCandidate {
+    pub candidate_id: String,
+    pub address: String,
+    pub name: Option<String>,
+    pub verified: bool,
+}
+
+/// Stable product-side candidate id (B2-1 LOCAL
+/// DEFINITION, approved 2026-12-04): "owner-" + the
+/// first 12 hex chars of sha256(address). An address
+/// hash does not renumber when accounts are added or
+/// removed (the draft's owner-N, numbering by sorted
+/// address, would); B2-2 takes this id as the candidate
+/// reference, so stability is required.
+pub fn candidate_id_for(address: &str) -> String {
+    let hash = crate::operation_binding::sha256_hex(address.as_bytes());
+    format!("owner-{}", &hash[..12])
 }
 
 /// One thread: a subject-group of messages (local
@@ -193,6 +228,25 @@ pub trait MailSource: Send + Sync {
     fn delete(&self, _message_id: &str) -> Result<(), MailError> {
         Err(MailError::Unavailable(
             "mail delete unavailable for this source".to_string(),
+        ))
+    }
+
+    /// B2-1: list every address of every configured
+    /// Mail.app account, one candidate per address,
+    /// sorted by address. `verified` is false until
+    /// B2-2. Empty when no account is configured (a
+    /// normal state, not a 404).
+    ///
+    /// Default is Unavailable (the `delete()` precedent):
+    /// a source that does not implement it must say so
+    /// rather than claim a candidate list. The three
+    /// production sources (AppleScript / Mock /
+    /// Unavailable) all implement this explicitly, so
+    /// the default can never silently mask a production
+    /// gap.
+    fn owner_candidates(&self) -> Result<Vec<OwnerCandidate>, MailError> {
+        Err(MailError::Unavailable(
+            "owner candidates unavailable for this source".to_string(),
         ))
     }
 }
@@ -318,6 +372,37 @@ pub fn parse_dump(text: &str) -> (Vec<RawMessageMeta>, HashMap<String, String>) 
         });
     }
     (metas, snippets)
+}
+
+/// Parse the owner-candidates dump: one address per
+/// line, fields separated by ASCII 31: address, account
+/// user name (possibly empty). Malformed lines are
+/// skipped. Returns (address, name) pairs; the caller
+/// builds `OwnerCandidate` rows (candidate id via
+/// `candidate_id_for`, verified false) and sorts by
+/// address.
+pub fn parse_owner_candidates(text: &str) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    // AppleScript writes `return` as a bare CR on macOS;
+    // split both CR and LF so the dump format is stable
+    // across the gateway and test platforms (the
+    // `parse_dump` precedent).
+    for line in text.split(['\r', '\n']) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = line.split('\u{1f}').collect();
+        if fields.len() != 2 {
+            continue;
+        }
+        let address = fields[0].trim().to_string();
+        if address.is_empty() {
+            continue;
+        }
+        let name = fields[1].trim().to_string();
+        out.push((address, if name.is_empty() { None } else { Some(name) }));
+    }
+    out
 }
 
 /// Clamp a threads-list limit (plan S3): default 50,
@@ -452,6 +537,19 @@ impl MailSource for MockMailSource {
         // tests inject their own fake.
         Ok(())
     }
+
+    fn owner_candidates(&self) -> Result<Vec<OwnerCandidate>, MailError> {
+        // B2-1: the Mock source has one fixed account
+        // (see `mailbox` above): its single address is
+        // the only candidate. Never fabricate a second
+        // account.
+        Ok(vec![OwnerCandidate {
+            candidate_id: candidate_id_for("mock@example.invalid"),
+            address: "mock@example.invalid".to_string(),
+            name: Some("Mock Mailbox".to_string()),
+            verified: false,
+        }])
+    }
 }
 
 /// Every call fails: the production source on platforms
@@ -490,6 +588,12 @@ impl MailSource for UnavailableMailSource {
     }
 
     fn delete(&self, _message_id: &str) -> Result<(), MailError> {
+        Err(MailError::Unavailable(
+            "mail source unavailable on this platform".to_string(),
+        ))
+    }
+
+    fn owner_candidates(&self) -> Result<Vec<OwnerCandidate>, MailError> {
         Err(MailError::Unavailable(
             "mail source unavailable on this platform".to_string(),
         ))
@@ -745,6 +849,39 @@ end timeout"#,
     )
 }
 
+/// AppleScript for the owner-candidates list (B2-1,
+/// best-effort — the exact enumeration form is
+/// UNVERIFIED: window validation on a real Mac is the
+/// proof, same as the batch-1 read scripts). One line
+/// per address: address, then the account's user name,
+/// separated by character id 31 (the `mailbox()` /
+/// `parse_dump` separator precedent); names go through
+/// `cleanText` so no tab, return, or linefeed can break
+/// a line. Plain string construction (no macOS calls)
+/// so the guard test runs on every platform.
+#[cfg(any(target_os = "macos", test))]
+fn owner_candidates_script() -> String {
+    r#"on cleanText(t)
+  set AppleScript's text item delimiters to {tab, return, linefeed}
+  set parts to text items of t
+  set AppleScript's text item delimiters to " "
+  return parts as string
+end cleanText
+with timeout of 30 seconds
+  tell application "Mail"
+    set out to ""
+    repeat with a in accounts
+      set nm to my cleanText(user name of a)
+      repeat with addr in email addresses of a
+        set out to out & addr & (character id 31) & nm & return
+      end repeat
+    end repeat
+    return out
+  end tell
+end timeout"#
+        .to_string()
+}
+
 #[cfg(target_os = "macos")]
 impl AppleScriptMailSource {
     pub fn new() -> Self {
@@ -970,6 +1107,34 @@ end timeout"#;
             }),
             Err(other) => Err(other),
         }
+    }
+
+    fn owner_candidates(&self) -> Result<Vec<OwnerCandidate>, MailError> {
+        // B2-1: the mail_running() gate is REQUIRED —
+        // without it AppleScript would launch Mail.app
+        // as a side effect (B2-0) and "not running"
+        // could never be reported as 502. run_script
+        // gates again, but the explicit check keeps the
+        // intent visible here. 30 s timeout via
+        // run_script. The script form is best-effort:
+        // window validation on a real Mac is the proof.
+        // No accounts configured → Ok(vec![]) (a normal
+        // state, not a 404).
+        if !Self::mail_running() {
+            return Err(MailError::NotRunning);
+        }
+        let dump = Self::run_script(&owner_candidates_script())?;
+        let mut candidates: Vec<OwnerCandidate> = parse_owner_candidates(&dump)
+            .into_iter()
+            .map(|(address, name)| OwnerCandidate {
+                candidate_id: candidate_id_for(&address),
+                address,
+                name,
+                verified: false,
+            })
+            .collect();
+        candidates.sort_by(|a, b| a.address.cmp(&b.address));
+        Ok(candidates)
     }
 
     fn setup(&self) -> Result<SetupInfo, MailError> {
@@ -1351,6 +1516,113 @@ mod tests {
         let source = UnavailableMailSource;
         assert!(matches!(source.mailbox(), Err(MailError::Unavailable(_))));
         assert!(matches!(source.threads(50, 0), Err(MailError::Unavailable(_))));
+    }
+
+    #[test]
+    fn candidate_ids_are_stable_address_hashes() {
+        // B2-1: expected values computed independently
+        // with python hashlib BEFORE writing this test
+        // (sha256("apple@example.invalid")[:12] =
+        // 75a6e12b16af; sha256("zebra@example.invalid")[:12]
+        // = ac827694ad50) — never copied from code output.
+        assert_eq!(candidate_id_for("apple@example.invalid"), "owner-75a6e12b16af");
+        assert_eq!(candidate_id_for("zebra@example.invalid"), "owner-ac827694ad50");
+        assert_eq!(
+            candidate_id_for("apple@example.invalid"),
+            candidate_id_for("apple@example.invalid"),
+            "same address must give the same id"
+        );
+        assert!(
+            candidate_id_for("apple@example.invalid").starts_with("owner-"),
+            "id must carry the owner- prefix"
+        );
+    }
+
+    #[test]
+    fn owner_candidates_script_enumerates_accounts() {
+        // B2-1: the enumeration form is best-effort (the
+        // exact AppleScript is UNVERIFIED — window
+        // validation on a real Mac is the proof). This
+        // guard only locks the construction: iterate
+        // accounts, read each account's user name +
+        // email addresses, one line per address with the
+        // character-id-31 separator, 30 s timeout, and
+        // no write verb anywhere.
+        let script = owner_candidates_script();
+        assert!(
+            script.contains("repeat with a in accounts"),
+            "must iterate accounts: {script}"
+        );
+        assert!(
+            script.contains("email addresses of a"),
+            "must read each account's addresses: {script}"
+        );
+        assert!(
+            script.contains("user name of a"),
+            "must read each account's user name: {script}"
+        );
+        assert!(
+            script.contains("character id 31"),
+            "field separator missing: {script}"
+        );
+        assert!(
+            script.contains("with timeout of 30 seconds"),
+            "30 s timeout missing: {script}"
+        );
+        assert!(
+            !script.to_lowercase().contains("delete"),
+            "a read must never delete: {script}"
+        );
+        assert!(
+            !script.to_lowercase().contains("make new"),
+            "a read must never create: {script}"
+        );
+    }
+
+    #[test]
+    fn owner_candidates_dump_parsing() {
+        let dump = "zebra@example.invalid\u{1f}Multi\r\napple@example.invalid\u{1f}Multi\nbad line\n\u{1f}NoAddr\nempty@example.invalid\u{1f}\n";
+        let parsed = parse_owner_candidates(dump);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(
+            parsed[0],
+            ("zebra@example.invalid".to_string(), Some("Multi".to_string()))
+        );
+        assert_eq!(
+            parsed[1],
+            ("apple@example.invalid".to_string(), Some("Multi".to_string()))
+        );
+        // Empty name parses to None, not an empty string.
+        assert_eq!(
+            parsed[2],
+            ("empty@example.invalid".to_string(), None)
+        );
+    }
+
+    #[test]
+    fn mock_owner_candidates_returns_its_fixed_account() {
+        // B2-1: the Mock source has one fixed account
+        // (see `mailbox`): exactly one candidate, never
+        // a fabricated second account.
+        let source = MockMailSource;
+        let candidates = source.owner_candidates().expect("candidates");
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].address, "mock@example.invalid");
+        assert_eq!(candidates[0].name.as_deref(), Some("Mock Mailbox"));
+        assert!(!candidates[0].verified);
+        assert_eq!(
+            candidates[0].candidate_id,
+            candidate_id_for("mock@example.invalid")
+        );
+    }
+
+    #[test]
+    fn unavailable_source_fails_owner_candidates() {
+        let source = UnavailableMailSource;
+        assert!(matches!(
+            source.owner_candidates(),
+            Err(MailError::Unavailable(_))
+        ));
     }
 
     #[test]

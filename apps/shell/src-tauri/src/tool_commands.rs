@@ -56,7 +56,7 @@ use agent_desktop::stream_client::{
 };
 use agent_desktop::email_client::{
     EmailClient, MailDeleteResponse, MailMessageRow, MailSyncResult, MailboxInfo, MailboxSetup,
-    MessageView, SendMailInput, SentMessageRow, ThreadView,
+    MessageView, OwnerCandidate, SendMailInput, SentMessageRow, ThreadView,
 };
 use agent_desktop::imessage_client::{IMessageClient, IMessageSyncResult, IMessageThreadRow, SendIMessageInput, SentIMessageRow};
 use agent_desktop::contacts_client::{
@@ -1741,6 +1741,14 @@ fn email_client() -> Result<EmailClient, String> {
 #[tauri::command(rename_all = "snake_case")]
 pub fn email_mailbox() -> Result<MailboxInfo, String> {
     email_client()?.mailbox().map_err(agent_err_string)
+}
+
+/// B2-1: list owner candidates (one per address of
+/// every configured Mail.app account). A plain read,
+/// same as `email_mailbox`.
+#[tauri::command(rename_all = "snake_case")]
+pub fn email_owner_candidates() -> Result<Vec<OwnerCandidate>, String> {
+    email_client()?.list_owner_candidates().map_err(agent_err_string)
 }
 
 #[tauri::command(rename_all = "snake_case")]

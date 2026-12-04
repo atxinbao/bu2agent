@@ -12,11 +12,28 @@ import type {
   MailboxInfo,
   MailboxSetup,
   MessageView,
+  OwnerCandidate,
   SendMailInput,
   SentMessage,
   SyncedMessage,
   ThreadView,
 } from "./email_client";
+
+interface ServerOwnerCandidate {
+  candidate_id: string;
+  address: string;
+  name: string | null;
+  verified: boolean;
+}
+
+function toOwnerCandidate(server: ServerOwnerCandidate): OwnerCandidate {
+  return {
+    candidateId: server.candidate_id,
+    address: server.address,
+    name: server.name,
+    verified: server.verified,
+  };
+}
 
 interface ServerMailSyncResult {
   synced_count: number;
@@ -164,6 +181,11 @@ function toMailDeleteResult(server: ServerMailDeleteResponse): MailDeleteResult 
 export class InvokeEmailClient implements EmailGateway {
   mailbox(): Promise<MailboxInfo> {
     return invoke("email_mailbox");
+  }
+
+  async listOwnerCandidates(): Promise<OwnerCandidate[]> {
+    const candidates = await invoke<ServerOwnerCandidate[]>("email_owner_candidates");
+    return candidates.map(toOwnerCandidate);
   }
 
   async syncMail(): Promise<MailSyncResult> {

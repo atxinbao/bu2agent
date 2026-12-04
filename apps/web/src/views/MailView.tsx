@@ -30,6 +30,7 @@ import type {
   MailboxInfo,
   MailboxSetup,
   MessageView,
+  OwnerCandidate,
   SendMailInput,
   SentMessage,
   SyncedMessage,
@@ -82,6 +83,7 @@ export function MailView({
 }) {
   const [mailbox, setMailbox] = useState<MailboxInfo | null>(null);
   const [setup, setSetup] = useState<MailboxSetup | null>(null);
+  const [candidates, setCandidates] = useState<OwnerCandidate[] | null>(null);
   const [threads, setThreads] = useState<ThreadView[] | null>(null);
   const [thread, setThread] = useState<ThreadView | null>(null);
   const [message, setMessage] = useState<MessageView | null>(null);
@@ -104,6 +106,7 @@ export function MailView({
     try {
       setMailbox(await email.mailbox());
       setSetup(await email.mailboxSetup());
+      setCandidates(await email.listOwnerCandidates());
       setThreads(await email.threads(50, null));
       setSent(await email.listSent());
       setSynced(await email.listSynced());
@@ -496,6 +499,19 @@ export function MailView({
             </ul>
           )}
         </div>
+      )}
+      <h3>所有权候选</h3>
+      {(candidates ?? []).length === 0 ? (
+        <p className="empty">无候选地址。</p>
+      ) : (
+        <ul>
+          {(candidates ?? []).map((c) => (
+            <li key={c.candidateId}>
+              {c.name ? `${c.name} ` : ""}
+              {c.address}（{c.verified ? "已验证" : "未验证"}）
+            </li>
+          ))}
+        </ul>
       )}
       <div className="row">
         <button type="button" onClick={() => void refresh()} disabled={busy}>

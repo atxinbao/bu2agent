@@ -1,11 +1,12 @@
 //! Email client: Rust shell -> Mock Gateway email read
 //! surface (Task 22, batch 1, option A).
 //!
-//! Read-only: mailbox, mailbox/setup, threads list/get,
-//! message get, attachment download. No approval loop
-//! (reads). On non-macOS the gateway answers 501 and the
-//! error surfaces here unchanged; the packaged Mac app
-//! reads real Mail.app data via AppleScript.
+//! Read-only: mailbox, mailbox/setup, owner-candidates,
+//! threads list/get, message get, attachment download.
+//! No approval loop (reads). On non-macOS the gateway
+//! answers 501 and the error surfaces here unchanged;
+//! the packaged Mac app reads real Mail.app data via
+//! AppleScript.
 
 use serde::{Deserialize, Serialize};
 
@@ -27,6 +28,21 @@ pub struct MailboxSetup {
     pub configured: bool,
     pub source: String,
     pub steps: Vec<String>,
+}
+
+/// B2-1: one owner candidate — one address of one
+/// configured Mail.app account. The id is the
+/// product-side alias `owner-` + 12 hex of
+/// sha256(address) (the gateway computes it); there is
+/// no `account_id` (the B2-0 probe proved it
+/// unreadable). `verified` is false until B2-2
+/// verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerCandidate {
+    pub candidate_id: String,
+    pub address: String,
+    pub name: Option<String>,
+    pub verified: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,6 +189,13 @@ impl EmailClient {
 
     pub fn mailbox(&self) -> std::result::Result<MailboxInfo, AgentError> {
         Ok(self.http.get_json("/api/email/mailbox")?)
+    }
+
+    /// B2-1: list owner candidates (one per address of
+    /// every configured Mail.app account). A plain read
+    /// like `mailbox()`, same 10 s client.
+    pub fn list_owner_candidates(&self) -> std::result::Result<Vec<OwnerCandidate>, AgentError> {
+        Ok(self.http.get_json("/api/email/owner-candidates")?)
     }
 
     pub fn mailbox_setup(&self) -> std::result::Result<MailboxSetup, AgentError> {

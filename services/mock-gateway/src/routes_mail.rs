@@ -1,4 +1,4 @@
-//! Mail routes: /api/email (13).
+//! Mail routes: /api/email (14).
 //!
 //! The handlers moved here from `server.rs` (FU-5 S-9h, the last
 //! batch of the server.rs split). After this batch `server.rs`
@@ -108,6 +108,22 @@ pub(crate) async fn email_mailbox(State(state): State<AppState>) -> impl IntoRes
     match state.mail_source.mailbox() {
         Ok(info) => Json(serde_json::to_value(info).unwrap_or(serde_json::Value::Null)).into_response(),
         Err(err) => mail_error_response(err, "mailbox"),
+    }
+}
+
+/// B2-1 (Q-B2-01 (a)): list owner candidates — one
+/// per address of every configured Mail.app account.
+/// Read-only, no approval, no Effect, no event (the
+/// batch-1 read precedent). Sorted by address here so
+/// every source benefits, whatever order its own
+/// enumeration returns.
+pub(crate) async fn email_owner_candidates(State(state): State<AppState>) -> impl IntoResponse {
+    match state.mail_source.owner_candidates() {
+        Ok(mut candidates) => {
+            candidates.sort_by(|a, b| a.address.cmp(&b.address));
+            Json(serde_json::to_value(candidates).unwrap_or(serde_json::Value::Null)).into_response()
+        }
+        Err(err) => mail_error_response(err, "owner candidates"),
     }
 }
 

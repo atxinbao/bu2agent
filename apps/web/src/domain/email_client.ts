@@ -21,6 +21,19 @@ export interface MailboxSetup {
   steps: string[];
 }
 
+// B2-1: one owner candidate — one address of one
+// configured Mail.app account. The id is the
+// product-side alias `owner-` + 12 hex of
+// sha256(address); there is no accountId (the B2-0
+// probe proved it unreadable). `verified` is false
+// until B2-2 verification.
+export interface OwnerCandidate {
+  candidateId: string;
+  address: string;
+  name: string | null;
+  verified: boolean;
+}
+
 export interface ThreadView {
   threadId: string;
   subject: string;
@@ -124,6 +137,7 @@ export interface MailDeleteResult {
 export interface EmailGateway {
   mailbox(): Promise<MailboxInfo>;
   mailboxSetup(): Promise<MailboxSetup>;
+  listOwnerCandidates(): Promise<OwnerCandidate[]>;
   threads(limit: number | null, offset: number | null): Promise<ThreadView[]>;
   thread(threadId: string): Promise<ThreadView>;
   message(messageId: string): Promise<MessageView>;
@@ -135,6 +149,22 @@ export interface EmailGateway {
   deleteMessage(messageId: string, toolCallId: string): Promise<MailDeleteResult>;
   listSynced(): Promise<SyncedMessage[]>;
   synced(messageId: string): Promise<SyncedMessage>;
+}
+
+interface ServerOwnerCandidate {
+  candidate_id: string;
+  address: string;
+  name: string | null;
+  verified: boolean;
+}
+
+function toOwnerCandidate(server: ServerOwnerCandidate): OwnerCandidate {
+  return {
+    candidateId: server.candidate_id,
+    address: server.address,
+    name: server.name,
+    verified: server.verified,
+  };
 }
 
 interface ServerMailSyncResult {
@@ -322,6 +352,14 @@ export class EmailClient implements EmailGateway {
 
   mailbox(): Promise<MailboxInfo> {
     return this.requestJson<MailboxInfo>("GET", "/api/email/mailbox");
+  }
+
+  async listOwnerCandidates(): Promise<OwnerCandidate[]> {
+    const candidates = await this.requestJson<ServerOwnerCandidate[]>(
+      "GET",
+      "/api/email/owner-candidates",
+    );
+    return candidates.map(toOwnerCandidate);
   }
 
   async syncMail(): Promise<MailSyncResult> {
