@@ -179,6 +179,20 @@ struct ApprovalRequestDto {
     phones: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     emails: Option<Vec<String>>,
+    /// B2-2: the owner challenge presentation. The
+    /// server recomputes the challenge digests from
+    /// these fields; a client hash is never trusted —
+    /// except `code_hash`, which IS a client-presented
+    /// hash (the notes.append `base_body_hash`
+    /// precedent): the code itself never travels.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    candidate_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    challenge_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -254,7 +268,7 @@ impl AgentClient {
             return Err(invalid("unknown tool").into());
         };
         self.post_approval(
-            &ApprovalRequestDto { tool: tool.to_string(), path: None, content_base64: None, append: None, to: None, subject: None, body: None, thread_id: None, calendar_id: None, title: None, start_ms: None, end_ms: None, all_day: None, location: None, notes: None, native_id: None, folder: None, name: None, note_id: None, base_body_hash: None, contact_id: None, display_name: None, organization: None, job_title: None, phones: None, emails: None },
+            &ApprovalRequestDto { tool: tool.to_string(), path: None, content_base64: None, append: None, to: None, subject: None, body: None, thread_id: None, calendar_id: None, title: None, start_ms: None, end_ms: None, all_day: None, location: None, notes: None, native_id: None, folder: None, name: None, note_id: None, base_body_hash: None, contact_id: None, display_name: None, organization: None, job_title: None, phones: None, emails: None, candidate_id: None, challenge_id: None, code_hash: None, idempotency_key: None },
             requires,
         )
     }
@@ -305,6 +319,10 @@ impl AgentClient {
                     job_title: None,
                     phones: None,
                     emails: None,
+                    candidate_id: None,
+                    challenge_id: None,
+                    code_hash: None,
+                    idempotency_key: None,
                 }
             }
             "fs.delete" => {
@@ -337,6 +355,10 @@ impl AgentClient {
                     job_title: None,
                     phones: None,
                     emails: None,
+                    candidate_id: None,
+                    challenge_id: None,
+                    code_hash: None,
+                    idempotency_key: None,
                 }
             }
             // D1-6b-1: a mail send approval binds the exact
@@ -387,6 +409,10 @@ impl AgentClient {
                     job_title: None,
                     phones: None,
                     emails: None,
+                    candidate_id: None,
+                    challenge_id: None,
+                    code_hash: None,
+                    idempotency_key: None,
                 }
             }
             // MCL-4 revisit: an iMessage send approval binds
@@ -439,6 +465,10 @@ impl AgentClient {
                     job_title: None,
                     phones: None,
                     emails: None,
+                    candidate_id: None,
+                    challenge_id: None,
+                    code_hash: None,
+                    idempotency_key: None,
                 }
             }
             // D1-6b-2: a calendar create approval binds the
@@ -503,6 +533,10 @@ impl AgentClient {
                     job_title: None,
                     phones: None,
                     emails: None,
+                    candidate_id: None,
+                    challenge_id: None,
+                    code_hash: None,
+                    idempotency_key: None,
                 }
             }
             // D1-6b-3: a mail delete approval binds the
@@ -542,6 +576,10 @@ impl AgentClient {
                     job_title: None,
                     phones: None,
                     emails: None,
+                    candidate_id: None,
+                    challenge_id: None,
+                    code_hash: None,
+                    idempotency_key: None,
                 }
             }
             // D1-6b-4: a note create approval binds the
@@ -588,6 +626,10 @@ impl AgentClient {
                     job_title: None,
                     phones: None,
                     emails: None,
+                    candidate_id: None,
+                    challenge_id: None,
+                    code_hash: None,
+                    idempotency_key: None,
                 }
             }
             // D1-6b-4: a note append approval binds the
@@ -636,6 +678,10 @@ impl AgentClient {
                     job_title: None,
                     phones: None,
                     emails: None,
+                    candidate_id: None,
+                    challenge_id: None,
+                    code_hash: None,
+                    idempotency_key: None,
                 }
             }
             // D1-6b-4: a note delete approval binds the
@@ -674,6 +720,10 @@ impl AgentClient {
                     job_title: None,
                     phones: None,
                     emails: None,
+                    candidate_id: None,
+                    challenge_id: None,
+                    code_hash: None,
+                    idempotency_key: None,
                 }
             }
             // MCL-5: a contacts create approval binds the
@@ -718,6 +768,10 @@ impl AgentClient {
                     job_title: Some(args.get("job_title").cloned().unwrap_or_default()),
                     phones: Some(phones),
                     emails: Some(emails),
+                    candidate_id: None,
+                    challenge_id: None,
+                    code_hash: None,
+                    idempotency_key: None,
                 }
             }
             // MCL-5: a contacts update approval binds the
@@ -766,6 +820,10 @@ impl AgentClient {
                     job_title: Some(args.get("job_title").cloned().unwrap_or_default()),
                     phones: Some(phones),
                     emails: Some(emails),
+                    candidate_id: None,
+                    challenge_id: None,
+                    code_hash: None,
+                    idempotency_key: None,
                 }
             }
             // MCL-5: a contacts delete approval binds the
@@ -806,6 +864,132 @@ impl AgentClient {
                     job_title: None,
                     phones: None,
                     emails: None,
+                    candidate_id: None,
+                    challenge_id: None,
+                    code_hash: None,
+                    idempotency_key: None,
+                }
+            }
+            // B2-2: a challenge-create approval binds the
+            // candidate id + the client-supplied
+            // idempotency key (Q-B2-14/21). The server
+            // recomputes the digest from them, never from
+            // a client hash. Both fields must be present
+            // and non-empty (the gateway's 400s); a
+            // missing field is a client error here, not a
+            // tool-only request — a tool-only record could
+            // never authorize the real create.
+            "mail-owner.challenge-create" => {
+                let args = args.ok_or_else(|| {
+                    invalid("mail-owner.challenge-create approval requires candidate_id and idempotency_key")
+                })?;
+                let (Some(candidate_id), Some(idempotency_key)) =
+                    (args.get("candidate_id"), args.get("idempotency_key"))
+                else {
+                    return Err(invalid(
+                        "mail-owner.challenge-create approval requires candidate_id and idempotency_key",
+                    )
+                    .into());
+                };
+                if candidate_id.is_empty() || idempotency_key.trim().is_empty() {
+                    return Err(invalid(
+                        "mail-owner.challenge-create approval requires non-empty candidate_id and idempotency_key",
+                    )
+                    .into());
+                }
+                ApprovalRequestDto {
+                    tool: tool.to_string(),
+                    path: None,
+                    content_base64: None,
+                    append: None,
+                    to: None,
+                    subject: None,
+                    body: None,
+                    thread_id: None,
+                    calendar_id: None,
+                    title: None,
+                    start_ms: None,
+                    end_ms: None,
+                    all_day: None,
+                    location: None,
+                    notes: None,
+                    native_id: None,
+                    folder: None,
+                    name: None,
+                    note_id: None,
+                    base_body_hash: None,
+                    contact_id: None,
+                    display_name: None,
+                    organization: None,
+                    job_title: None,
+                    phones: None,
+                    emails: None,
+                    candidate_id: Some(candidate_id.clone()),
+                    challenge_id: None,
+                    code_hash: None,
+                    idempotency_key: Some(idempotency_key.clone()),
+                }
+            }
+            // B2-2: a challenge-verify approval binds the
+            // challenge id + the sha256 of the typed code
+            // (Q-B2-14/21). The server recomputes the
+            // digest from them, never from the code
+            // itself. `code_hash` arrives as a string arg
+            // (the notes.append `base_body_hash`
+            // precedent: a client-presented hash) — the
+            // view computes it with the platform crypto
+            // (TS `crypto.subtle`); this client only
+            // forwards it. Both fields must be present
+            // and non-empty (the gateway's 400s).
+            "mail-owner.challenge-verify" => {
+                let args = args.ok_or_else(|| {
+                    invalid("mail-owner.challenge-verify approval requires challenge_id and code_hash")
+                })?;
+                let (Some(challenge_id), Some(code_hash)) =
+                    (args.get("challenge_id"), args.get("code_hash"))
+                else {
+                    return Err(invalid(
+                        "mail-owner.challenge-verify approval requires challenge_id and code_hash",
+                    )
+                    .into());
+                };
+                if challenge_id.is_empty() || code_hash.is_empty() {
+                    return Err(invalid(
+                        "mail-owner.challenge-verify approval requires non-empty challenge_id and code_hash",
+                    )
+                    .into());
+                }
+                ApprovalRequestDto {
+                    tool: tool.to_string(),
+                    path: None,
+                    content_base64: None,
+                    append: None,
+                    to: None,
+                    subject: None,
+                    body: None,
+                    thread_id: None,
+                    calendar_id: None,
+                    title: None,
+                    start_ms: None,
+                    end_ms: None,
+                    all_day: None,
+                    location: None,
+                    notes: None,
+                    native_id: None,
+                    folder: None,
+                    name: None,
+                    note_id: None,
+                    base_body_hash: None,
+                    contact_id: None,
+                    display_name: None,
+                    organization: None,
+                    job_title: None,
+                    phones: None,
+                    emails: None,
+                    candidate_id: None,
+                    challenge_id: Some(challenge_id.clone()),
+                    code_hash: Some(code_hash.clone()),
+                    idempotency_key: None,
                 }
             }
             _ => {

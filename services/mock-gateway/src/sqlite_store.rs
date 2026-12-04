@@ -75,7 +75,7 @@ use crate::execution_store::ExecutionFileRecord;
 // v21 新增 ORC-5 Swarm 表（Q-R5-01）。
 // v22 新增 AO-1 事件收件箱表（Q-AO-04）。
 // v23 新增 AO-2 通用定时器表（Q-AO-07）。
-pub const DB_SCHEMA_VERSION: i64 = 23;
+pub const DB_SCHEMA_VERSION: i64 = 24;
 
 /// Backend mode for the migrated domains. `Jsonl` is the
 /// pre-P0-D behaviour (SQLite absent or the emergency diagnostic
@@ -867,6 +867,36 @@ CREATE TABLE IF NOT EXISTS agent_timers (
 CREATE INDEX IF NOT EXISTS idx_agent_timers_due ON agent_timers (status, next_fire_ms);
 ";
 
+/// B2-2 v24 step: the `owner_challenges` fact table.
+/// `challenge_id` is the local `challenge-N` id
+/// (max-suffix + 1 in the record transaction — the
+/// `sent-N` precedent in `mail_send.rs`);
+/// `address_hash` is sha256(address) and `code_hash`
+/// is sha256(code) — the address and the code
+/// themselves are never stored (red line 14).
+/// `verified_ms` is nullable, set only by a successful
+/// verify (the approved verify response carries it).
+/// `status` is one of pending / verified / expired /
+/// consumed; only the first three are written by B2-2.
+const SCHEMA_V24: &str = "
+CREATE TABLE IF NOT EXISTS owner_challenges (
+    challenge_id TEXT PRIMARY KEY,
+    candidate_id TEXT NOT NULL,
+    address_hash TEXT NOT NULL,
+    code_hash TEXT NOT NULL,
+    status TEXT NOT NULL,
+    attempts INTEGER NOT NULL,
+    max_attempts INTEGER NOT NULL,
+    expires_ms INTEGER NOT NULL,
+    verified_ms INTEGER,
+    effect_id TEXT NOT NULL,
+    policy_version TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    origin_device_id TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_owner_challenges_candidate ON owner_challenges (candidate_id, status);
+";
+
 /// MCL-4 v17 step: `sent_imessages` fact table.
 /// `sent_id` is the local `sent-imsg-N` id
 /// (max-suffix + 1 in the record transaction — the
@@ -1262,6 +1292,15 @@ pub fn apply_migrations(conn: &mut Connection) -> Result<(), String> {
         tx.execute_batch(SCHEMA_V23).map_err(err)?;
         tx.execute(
             "INSERT INTO db_meta (key, value) VALUES ('db_schema_version', '23')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [],
+        )
+        .map_err(err)?;
+    }
+    if version < 24 {
+        tx.execute_batch(SCHEMA_V24).map_err(err)?;
+        tx.execute(
+            "INSERT INTO db_meta (key, value) VALUES ('db_schema_version', '24')
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             [],
         )
@@ -2620,6 +2659,20 @@ const REDACTED_PAYLOAD_FIELDS: &[&str] = &[
     // `source_event_id` — the source's own event id,
     // an id only, like `message_id` for synced mail.
     "source_event_id",
+    // B2-2 `owner_challenge.created` /
+    // `owner_challenge.verified` fields (each added with
+    // its reason, per this helper's own rule):
+    // `challenge_id` — the challenge's local id, like
+    // `message_id` for synced mail.
+    "challenge_id",
+    // `candidate_id` — the candidate's product-side
+    // alias (`owner-` + 12 hex), an id only, never the
+    // address it aliases.
+    "candidate_id",
+    // `address_hash` — sha256 of the candidate address,
+    // like `sender_hash` for synced mail: the address
+    // is auditable without naming it.
+    "address_hash",
 ];
 
 pub(crate) fn redact_event_payload(kind: &str, payload_json: &str) -> String {

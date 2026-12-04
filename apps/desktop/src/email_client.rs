@@ -1,5 +1,6 @@
 //! Email client: Rust shell -> Mock Gateway email read
-//! surface (Task 22, batch 1, option A).
+//! surface (Task 22, batch 1, option A) + the B2-2
+//! owner-challenge write surface (create/verify).
 //!
 //! Read-only: mailbox, mailbox/setup, owner-candidates,
 //! threads list/get, message get, attachment download.
@@ -7,6 +8,12 @@
 //! answers 501 and the error surfaces here unchanged;
 //! the packaged Mac app reads real Mail.app data via
 //! AppleScript.
+//!
+//! B2-2 writes (create/verify) go through the
+//! digest-bound approval flow (approval_request ->
+//! decide -> challenge route) and use the
+//! long-timeout client (the F-1 reason: the
+//! gateway-side send can take up to 30 s).
 
 use serde::{Deserialize, Serialize};
 
@@ -43,6 +50,47 @@ pub struct OwnerCandidate {
     pub address: String,
     pub name: Option<String>,
     pub verified: bool,
+}
+
+/// B2-2: the challenge-create request (the gateway
+/// route's DTO shape). The code is generated
+/// server-side — the client never sends one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerChallengeCreateInput {
+    pub candidate_id: String,
+    pub idempotency_key: String,
+    pub tool_call_id: String,
+}
+
+/// B2-2: the challenge-verify request (the gateway
+/// route's DTO shape). The typed code travels here —
+/// the desktop client never stores it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerChallengeVerifyInput {
+    pub code: String,
+    pub tool_call_id: String,
+}
+
+/// B2-2: the challenge-create response (the approved
+/// shape + the send precedent's `replayed` flag). No
+/// code, no code hash, no address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerChallengeCreate {
+    pub challenge_id: String,
+    pub candidate_id: String,
+    pub expires_ms: i64,
+    pub delivery: String,
+    pub replayed: bool,
+}
+
+/// B2-2: the challenge-verify response (the approved
+/// shape).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerChallengeVerify {
+    pub challenge_id: String,
+    pub candidate_id: String,
+    pub status: String,
+    pub verified_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,6 +244,41 @@ impl EmailClient {
     /// like `mailbox()`, same 10 s client.
     pub fn list_owner_candidates(&self) -> std::result::Result<Vec<OwnerCandidate>, AgentError> {
         Ok(self.http.get_json("/api/email/owner-candidates")?)
+    }
+
+    /// B2-2: issue a one-time code to a candidate
+    /// address (approval_request -> decide -> this).
+    /// Long-timeout client (the F-1 reason: the
+    /// gateway-side send can take up to 30 s). The
+    /// gateway's `replayed` flag is decoded; the row
+    /// is the fact record.
+    pub fn create_challenge(
+        &self,
+        input: &OwnerChallengeCreateInput,
+    ) -> std::result::Result<OwnerChallengeCreate, AgentError> {
+        let body = serde_json::to_string(input)
+            .map_err(|_| crate::http_client::transport_error("cannot encode challenge create"))?;
+        Ok(self
+            .sync_http
+            .post_json("/api/email/owners/challenges", &body)?)
+    }
+
+    /// B2-2: verify a typed code against a challenge
+    /// (approval_request -> decide -> this).
+    /// Long-timeout client (same F-1 reason as create:
+    /// the verify route is cheap, but the shared
+    /// client keeps the write surface on one timeout).
+    pub fn verify_challenge(
+        &self,
+        challenge_id: &str,
+        input: &OwnerChallengeVerifyInput,
+    ) -> std::result::Result<OwnerChallengeVerify, AgentError> {
+        let body = serde_json::to_string(input)
+            .map_err(|_| crate::http_client::transport_error("cannot encode challenge verify"))?;
+        Ok(self.sync_http.post_json(
+            &format!("/api/email/owners/challenges/{challenge_id}/verify"),
+            &body,
+        )?)
     }
 
     pub fn mailbox_setup(&self) -> std::result::Result<MailboxSetup, AgentError> {

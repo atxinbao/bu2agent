@@ -56,7 +56,8 @@ use agent_desktop::stream_client::{
 };
 use agent_desktop::email_client::{
     EmailClient, MailDeleteResponse, MailMessageRow, MailSyncResult, MailboxInfo, MailboxSetup,
-    MessageView, OwnerCandidate, SendMailInput, SentMessageRow, ThreadView,
+    MessageView, OwnerCandidate, OwnerChallengeCreate, OwnerChallengeCreateInput,
+    OwnerChallengeVerify, OwnerChallengeVerifyInput, SendMailInput, SentMessageRow, ThreadView,
 };
 use agent_desktop::imessage_client::{IMessageClient, IMessageSyncResult, IMessageThreadRow, SendIMessageInput, SentIMessageRow};
 use agent_desktop::contacts_client::{
@@ -1749,6 +1750,45 @@ pub fn email_mailbox() -> Result<MailboxInfo, String> {
 #[tauri::command(rename_all = "snake_case")]
 pub fn email_owner_candidates() -> Result<Vec<OwnerCandidate>, String> {
     email_client()?.list_owner_candidates().map_err(agent_err_string)
+}
+
+/// B2-2: issue a one-time code to a candidate address.
+/// The create carries the decided digest-bound
+/// approval id and the client-supplied idempotency
+/// key; the gateway binds, consumes, and records the
+/// Effect + challenge row + delivery row.
+#[tauri::command(rename_all = "snake_case")]
+pub fn mail_challenge_create(
+    candidate_id: String,
+    idempotency_key: String,
+    tool_call_id: String,
+) -> Result<OwnerChallengeCreate, String> {
+    email_client()?
+        .create_challenge(&OwnerChallengeCreateInput {
+            candidate_id,
+            idempotency_key,
+            tool_call_id,
+        })
+        .map_err(agent_err_string)
+}
+
+/// B2-2: verify a typed code against a challenge. The
+/// verify carries the decided digest-bound approval
+/// id; the gateway binds, consumes, and records the
+/// Effect + verified row + event. The typed code
+/// travels here — the shell never stores it.
+#[tauri::command(rename_all = "snake_case")]
+pub fn mail_challenge_verify(
+    challenge_id: String,
+    code: String,
+    tool_call_id: String,
+) -> Result<OwnerChallengeVerify, String> {
+    email_client()?
+        .verify_challenge(
+            &challenge_id,
+            &OwnerChallengeVerifyInput { code, tool_call_id },
+        )
+        .map_err(agent_err_string)
 }
 
 #[tauri::command(rename_all = "snake_case")]

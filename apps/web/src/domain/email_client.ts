@@ -34,6 +34,45 @@ export interface OwnerCandidate {
   verified: boolean;
 }
 
+// B2-2: a challenge-create request. The code is
+// generated server-side — the client never sends one.
+// The idempotency key is client-supplied and required;
+// the toolCallId is the decided digest-bound approval
+// for this exact create.
+export interface OwnerChallengeCreateInput {
+  candidateId: string;
+  idempotencyKey: string;
+  toolCallId?: string;
+}
+
+// B2-2: a challenge-verify request. The typed code
+// travels here — the view never stores it after the
+// call returns.
+export interface OwnerChallengeVerifyInput {
+  code: string;
+  toolCallId?: string;
+}
+
+// B2-2: the challenge-create response (the approved
+// shape + the send precedent's `replayed` flag). No
+// code, no code hash, no address.
+export interface OwnerChallengeCreate {
+  challengeId: string;
+  candidateId: string;
+  expiresMs: number;
+  delivery: string;
+  replayed: boolean;
+}
+
+// B2-2: the challenge-verify response (the approved
+// shape).
+export interface OwnerChallengeVerify {
+  challengeId: string;
+  candidateId: string;
+  status: string;
+  verifiedMs: number;
+}
+
 export interface ThreadView {
   threadId: string;
   subject: string;
@@ -138,6 +177,11 @@ export interface EmailGateway {
   mailbox(): Promise<MailboxInfo>;
   mailboxSetup(): Promise<MailboxSetup>;
   listOwnerCandidates(): Promise<OwnerCandidate[]>;
+  createChallenge(input: OwnerChallengeCreateInput): Promise<OwnerChallengeCreate>;
+  verifyChallenge(
+    challengeId: string,
+    input: OwnerChallengeVerifyInput,
+  ): Promise<OwnerChallengeVerify>;
   threads(limit: number | null, offset: number | null): Promise<ThreadView[]>;
   thread(threadId: string): Promise<ThreadView>;
   message(messageId: string): Promise<MessageView>;
@@ -164,6 +208,44 @@ function toOwnerCandidate(server: ServerOwnerCandidate): OwnerCandidate {
     address: server.address,
     name: server.name,
     verified: server.verified,
+  };
+}
+
+interface ServerOwnerChallengeCreate {
+  challenge_id: string;
+  candidate_id: string;
+  expires_ms: number;
+  delivery: string;
+  replayed: boolean;
+}
+
+function toOwnerChallengeCreate(
+  server: ServerOwnerChallengeCreate,
+): OwnerChallengeCreate {
+  return {
+    challengeId: server.challenge_id,
+    candidateId: server.candidate_id,
+    expiresMs: server.expires_ms,
+    delivery: server.delivery,
+    replayed: server.replayed,
+  };
+}
+
+interface ServerOwnerChallengeVerify {
+  challenge_id: string;
+  candidate_id: string;
+  status: string;
+  verified_ms: number;
+}
+
+function toOwnerChallengeVerify(
+  server: ServerOwnerChallengeVerify,
+): OwnerChallengeVerify {
+  return {
+    challengeId: server.challenge_id,
+    candidateId: server.candidate_id,
+    status: server.status,
+    verifiedMs: server.verified_ms,
   };
 }
 
@@ -360,6 +442,34 @@ export class EmailClient implements EmailGateway {
       "/api/email/owner-candidates",
     );
     return candidates.map(toOwnerCandidate);
+  }
+
+  async createChallenge(
+    input: OwnerChallengeCreateInput,
+  ): Promise<OwnerChallengeCreate> {
+    const created = await this.postJson<ServerOwnerChallengeCreate>(
+      "/api/email/owners/challenges",
+      {
+        candidate_id: input.candidateId,
+        idempotency_key: input.idempotencyKey,
+        tool_call_id: input.toolCallId ?? null,
+      },
+    );
+    return toOwnerChallengeCreate(created);
+  }
+
+  async verifyChallenge(
+    challengeId: string,
+    input: OwnerChallengeVerifyInput,
+  ): Promise<OwnerChallengeVerify> {
+    const verified = await this.postJson<ServerOwnerChallengeVerify>(
+      `/api/email/owners/challenges/${challengeId}/verify`,
+      {
+        code: input.code,
+        tool_call_id: input.toolCallId ?? null,
+      },
+    );
+    return toOwnerChallengeVerify(verified);
   }
 
   async syncMail(): Promise<MailSyncResult> {

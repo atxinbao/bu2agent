@@ -236,6 +236,8 @@ fn main() {
             tool_commands::voice_onboarding_reset,
             tool_commands::email_mailbox,
             tool_commands::email_owner_candidates,
+            tool_commands::mail_challenge_create,
+            tool_commands::mail_challenge_verify,
             tool_commands::email_mailbox_setup,
             tool_commands::email_threads_list,
             tool_commands::email_thread_get,

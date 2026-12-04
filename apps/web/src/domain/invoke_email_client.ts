@@ -13,6 +13,10 @@ import type {
   MailboxSetup,
   MessageView,
   OwnerCandidate,
+  OwnerChallengeCreate,
+  OwnerChallengeCreateInput,
+  OwnerChallengeVerify,
+  OwnerChallengeVerifyInput,
   SendMailInput,
   SentMessage,
   SyncedMessage,
@@ -32,6 +36,44 @@ function toOwnerCandidate(server: ServerOwnerCandidate): OwnerCandidate {
     address: server.address,
     name: server.name,
     verified: server.verified,
+  };
+}
+
+interface ServerOwnerChallengeCreate {
+  challenge_id: string;
+  candidate_id: string;
+  expires_ms: number;
+  delivery: string;
+  replayed: boolean;
+}
+
+function toOwnerChallengeCreate(
+  server: ServerOwnerChallengeCreate,
+): OwnerChallengeCreate {
+  return {
+    challengeId: server.challenge_id,
+    candidateId: server.candidate_id,
+    expiresMs: server.expires_ms,
+    delivery: server.delivery,
+    replayed: server.replayed,
+  };
+}
+
+interface ServerOwnerChallengeVerify {
+  challenge_id: string;
+  candidate_id: string;
+  status: string;
+  verified_ms: number;
+}
+
+function toOwnerChallengeVerify(
+  server: ServerOwnerChallengeVerify,
+): OwnerChallengeVerify {
+  return {
+    challengeId: server.challenge_id,
+    candidateId: server.candidate_id,
+    status: server.status,
+    verifiedMs: server.verified_ms,
   };
 }
 
@@ -186,6 +228,29 @@ export class InvokeEmailClient implements EmailGateway {
   async listOwnerCandidates(): Promise<OwnerCandidate[]> {
     const candidates = await invoke<ServerOwnerCandidate[]>("email_owner_candidates");
     return candidates.map(toOwnerCandidate);
+  }
+
+  async createChallenge(
+    input: OwnerChallengeCreateInput,
+  ): Promise<OwnerChallengeCreate> {
+    const created = await invoke<ServerOwnerChallengeCreate>("mail_challenge_create", {
+      candidate_id: input.candidateId,
+      idempotency_key: input.idempotencyKey,
+      tool_call_id: input.toolCallId ?? null,
+    });
+    return toOwnerChallengeCreate(created);
+  }
+
+  async verifyChallenge(
+    challengeId: string,
+    input: OwnerChallengeVerifyInput,
+  ): Promise<OwnerChallengeVerify> {
+    const verified = await invoke<ServerOwnerChallengeVerify>("mail_challenge_verify", {
+      challenge_id: challengeId,
+      code: input.code,
+      tool_call_id: input.toolCallId ?? null,
+    });
+    return toOwnerChallengeVerify(verified);
   }
 
   async syncMail(): Promise<MailSyncResult> {

@@ -392,6 +392,44 @@ pub fn mail_delete_digest(native_id: &str) -> String {
     operation_digest("mail.delete", None, &params)
 }
 
+/// Digest for issuing an owner challenge (B2-2,
+/// Q-B2-14/21). LOCAL DEFINITION: the digest commits
+/// to the candidate id and the client-supplied
+/// idempotency key — the code does not exist yet at
+/// approval time (it is generated server-side after
+/// the approval is consumed), so it can never be part
+/// of the digest. Both the approval-request path and
+/// the create route call this same function over the
+/// same inputs, so the two digests can never drift
+/// apart. The signature is the plan §7 shape.
+pub fn owner_challenge_create_digest(candidate_id: &str, idempotency_key: &str) -> String {
+    let params = BTreeMap::from([
+        ("candidate_id".to_string(), candidate_id.to_string()),
+        ("idempotency_key".to_string(), idempotency_key.to_string()),
+    ]);
+    operation_digest("mail-owner.challenge-create", None, &params)
+}
+
+/// Digest for verifying an owner challenge (B2-2,
+/// Q-B2-14/21). LOCAL DEFINITION: the digest commits
+/// to the challenge id and the sha256 of the code the
+/// user typed — the code itself never enters the digest
+/// inputs (red line 14), only its hash, which the
+/// approval-request path receives as `code_hash` (the
+/// notes.append `base_body_hash` precedent: a
+/// client-presented hash as a digest input). The verify
+/// route recomputes the hash from the submitted code,
+/// so the two digests match exactly when the typed code
+/// is the approved one. Both sides call this same
+/// function, so they can never drift apart.
+pub fn owner_challenge_verify_digest(challenge_id: &str, code_hash: &str) -> String {
+    let params = BTreeMap::from([
+        ("challenge_id".to_string(), challenge_id.to_string()),
+        ("code_hash".to_string(), code_hash.to_string()),
+    ]);
+    operation_digest("mail-owner.challenge-verify", None, &params)
+}
+
 /// Digest for a real calendar create (D1-6b-2,
 /// Q-D1-6b-22). LOCAL DEFINITION: the digest commits
 /// to the calendar id, the title hash, the exact
@@ -843,6 +881,51 @@ mod tests {
             mail_send_digest(&["a@example.invalid".to_string()], "Hello", &sha256_hex(b"x")),
             "delete and send digests differ"
         );
+    }
+
+    #[test]
+    fn owner_challenge_digests_are_stable_but_sensitive() {
+        // B2-2: the create digest binds (candidate_id,
+        // idempotency_key); the verify digest binds
+        // (challenge_id, code_hash) — the code itself
+        // never enters either. The code_hash here is
+        // sha256("123456"), computed with python hashlib
+        // before writing this test.
+        let code_hash = "8d969eef6ecad3c29a3a629280e686cf0c3f5d5a86aff3ca12020c923adc6c92";
+        let create = owner_challenge_create_digest("owner-75a6e12b16af", "key-1");
+        assert_eq!(
+            owner_challenge_create_digest("owner-75a6e12b16af", "key-1"),
+            create
+        );
+        assert_ne!(
+            owner_challenge_create_digest("owner-ac827694ad50", "key-1"),
+            create,
+            "candidate changes the digest"
+        );
+        assert_ne!(
+            owner_challenge_create_digest("owner-75a6e12b16af", "key-2"),
+            create,
+            "key changes the digest"
+        );
+        let verify = owner_challenge_verify_digest("challenge-1", code_hash);
+        assert_eq!(
+            owner_challenge_verify_digest("challenge-1", code_hash),
+            verify
+        );
+        assert_ne!(
+            owner_challenge_verify_digest("challenge-2", code_hash),
+            verify,
+            "challenge changes the digest"
+        );
+        assert_ne!(
+            owner_challenge_verify_digest(
+                "challenge-1",
+                "91b4d142823f7d20c5f08df69122de43f35f057a988d9619f6d3138485c9a203"
+            ),
+            verify,
+            "code hash changes the digest"
+        );
+        assert_ne!(verify, create, "create and verify bind different tools");
     }
 
     #[test]

@@ -8745,6 +8745,15 @@ pub fn app(state: AppState) -> Router {
         .route("/api/email/mailbox", get(crate::routes_mail::email_mailbox))
         // B2-1: owner-candidates list read (Q-B2-01 (a)).
         .route("/api/email/owner-candidates", get(crate::routes_mail::email_owner_candidates))
+        // B2-2: owner challenges (Q-B2-04/11/14/21/22/23).
+        .route(
+            "/api/email/owners/challenges",
+            post(crate::routes_mail::email_owner_challenge_create),
+        )
+        .route(
+            "/api/email/owners/challenges/{challenge_id}/verify",
+            post(crate::routes_mail::email_owner_challenge_verify),
+        )
         .route("/api/email/mailbox/setup", get(crate::routes_mail::email_mailbox_setup))
         .route("/api/email/threads", get(crate::routes_mail::email_threads_list))
         .route("/api/email/threads/{thread_id}", get(crate::routes_mail::email_thread_get))

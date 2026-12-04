@@ -179,6 +179,29 @@ pub(crate) struct ApprovalRequestDto {
     job_title: Option<String>,
     phones: Option<Vec<String>>,
     emails: Option<Vec<String>>,
+    /// B2-2 (Q-B2-14/21): the owner challenge
+    /// presentation. The server recomputes the
+    /// challenge digests from these fields, never from
+    /// a client hash. The approval binds the exact
+    /// challenge operation, not the bare ability to
+    /// issue or verify challenges: a create binds the
+    /// candidate id plus the idempotency key, a verify
+    /// binds the challenge id plus the code hash.
+    ///
+    /// The code hash is sha256 of the typed code (the
+    /// notes.append base-body-hash precedent: a
+    /// client-presented hash as a digest input). The
+    /// code itself never enters the DTO (red line 14).
+    candidate_id: Option<String>,
+    challenge_id: Option<String>,
+    code_hash: Option<String>,
+    /// B2-2: the challenge-create idempotency key
+    /// (client-supplied, bound into the create digest
+    /// next to `candidate_id`; the 6b-1 send precedent
+    /// binds its own key the same way through the
+    /// route, but the approval DTO never carried one
+    /// until now).
+    idempotency_key: Option<String>,
     /// P3-C (§7): a client-presented Worker command spec.
     /// Never trusted: the handler recomputes the spec from
     /// the raw presentation below and rejects a mismatch.
@@ -682,6 +705,85 @@ pub(crate) async fn approval_request(
                     return bad_request("contacts.delete approval requires non-empty contact_id");
                 }
                 Some(crate::operation_binding::contact_delete_digest(contact_id))
+            }
+        }
+        "mail-owner.challenge-create" => {
+            // B2-2 (Q-B2-14/21): when the candidate id +
+            // idempotency key are presented, the digest
+            // is computed here from them — the same
+            // inputs the create route recomputes, so the
+            // two digests match. When they are entirely
+            // absent the request stays tool-only (the
+            // mail.send precedent): a tool-only record
+            // can never authorize the real create — the
+            // create route rejects a missing digest with
+            // 403 `approval_binding_mismatch`. A partial
+            // presentation is a client error. No planned
+            // Effect is created here (the `worker.run`
+            // precedent): the create route plans its own
+            // Effect on its write Execution (Q-D1-6b-23)
+            // and binds this approval to it at consume
+            // time.
+            if req.candidate_id.is_none() && req.idempotency_key.is_none() {
+                None
+            } else {
+                let (Some(candidate_id), Some(idempotency_key)) = (
+                    req.candidate_id.as_deref(),
+                    req.idempotency_key.as_deref(),
+                ) else {
+                    return bad_request(
+                        "mail-owner.challenge-create approval requires candidate_id and idempotency_key",
+                    );
+                };
+                if candidate_id.is_empty() || idempotency_key.trim().is_empty() {
+                    return bad_request(
+                        "mail-owner.challenge-create approval requires non-empty candidate_id and idempotency_key",
+                    );
+                }
+                Some(crate::operation_binding::owner_challenge_create_digest(
+                    candidate_id,
+                    idempotency_key,
+                ))
+            }
+        }
+        "mail-owner.challenge-verify" => {
+            // B2-2 (Q-B2-14/21): when the challenge id +
+            // code hash are presented, the digest is
+            // computed here from them — the same inputs
+            // the verify route recomputes from the
+            // submitted code, so the two digests match.
+            // The code itself never enters the DTO (red
+            // line 14): only its hash, presented by the
+            // client the same way notes.append presents
+            // `base_body_hash`. When both are absent the
+            // request stays tool-only (the mail.send
+            // precedent): a tool-only record can never
+            // authorize the real verify — the verify
+            // route rejects a missing digest with 403
+            // `approval_binding_mismatch`. A partial
+            // presentation is a client error. No planned
+            // Effect is created here (the `worker.run`
+            // precedent).
+            if req.challenge_id.is_none() && req.code_hash.is_none() {
+                None
+            } else {
+                let (Some(challenge_id), Some(code_hash)) = (
+                    req.challenge_id.as_deref(),
+                    req.code_hash.as_deref(),
+                ) else {
+                    return bad_request(
+                        "mail-owner.challenge-verify approval requires challenge_id and code_hash",
+                    );
+                };
+                if challenge_id.is_empty() || code_hash.is_empty() {
+                    return bad_request(
+                        "mail-owner.challenge-verify approval requires non-empty challenge_id and code_hash",
+                    );
+                }
+                Some(crate::operation_binding::owner_challenge_verify_digest(
+                    challenge_id,
+                    code_hash,
+                ))
             }
         }
         "worker.run" => {

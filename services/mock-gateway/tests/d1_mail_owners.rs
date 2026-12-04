@@ -288,7 +288,7 @@ async fn ow3_red_lines_no_events_no_secrets_no_bump() {
     // and after the call is identical — the seed import
     // itself writes events, so the assertion is
     // "unchanged", not "zero"); the response carries no
-    // secret-shaped strings; and the DB stays at v23
+    // secret-shaped strings; and the DB stays at v24
     // (B2-1 adds no table, no bump).
     let h = Harness::serve().await;
     let before = h.event_count();
@@ -306,7 +306,7 @@ async fn ow3_red_lines_no_events_no_secrets_no_bump() {
         "a read must not write events"
     );
     assert_eq!(h.schema_version(), DB_SCHEMA_VERSION);
-    assert_eq!(h.schema_version(), 23, "B2-1 must not bump the schema");
+    assert_eq!(h.schema_version(), 24, "B2-2 bumps the schema to v24");
 }
 
 #[tokio::test]

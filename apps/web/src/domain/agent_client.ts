@@ -93,6 +93,8 @@ function requiresApproval(tool: string): boolean | undefined {
     case "mail.send":
     case "imessage.send":
     case "mail.delete":
+    case "mail-owner.challenge-create":
+    case "mail-owner.challenge-verify":
     case "calendar.create":
     case "notes.create":
     case "notes.append":
@@ -320,6 +322,35 @@ export class AgentClient implements AgentGateway {
         throw new Error("contacts.delete approval requires contact_id");
       }
       body.contact_id = args.contact_id;
+    } else if (tool === "mail-owner.challenge-create") {
+      // B2-2: a challenge-create approval binds the
+      // candidate id + the client-supplied idempotency
+      // key (Q-B2-14/21). The server recomputes the
+      // digest from them, never from a client hash.
+      if (args?.candidate_id === undefined || args?.idempotency_key === undefined) {
+        throw new Error(
+          "mail-owner.challenge-create approval requires candidate_id and idempotency_key",
+        );
+      }
+      body.candidate_id = args.candidate_id;
+      body.idempotency_key = args.idempotency_key;
+    } else if (tool === "mail-owner.challenge-verify") {
+      // B2-2: a challenge-verify approval binds the
+      // challenge id + the sha256 of the typed code
+      // (Q-B2-14/21). The server recomputes the digest
+      // from them, never from the code itself.
+      // `code_hash` arrives as a string arg (the
+      // notes.append `base_body_hash` precedent: a
+      // client-presented hash) — the view computes it
+      // with `crypto.subtle`; this client only forwards
+      // it.
+      if (args?.challenge_id === undefined || args?.code_hash === undefined) {
+        throw new Error(
+          "mail-owner.challenge-verify approval requires challenge_id and code_hash",
+        );
+      }
+      body.challenge_id = args.challenge_id;
+      body.code_hash = args.code_hash;
     }
     const response = await this.post<ApprovalRequestResponse>("/approval/request", body);
     if (response.requires_approval !== requires) {

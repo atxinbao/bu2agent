@@ -1,4 +1,4 @@
-//! Mail routes: /api/email (14).
+//! Mail routes: /api/email (16).
 //!
 //! The handlers moved here from `server.rs` (FU-5 S-9h, the last
 //! batch of the server.rs split). After this batch `server.rs`
@@ -1180,6 +1180,845 @@ pub(crate) async fn email_synced_get(
             .into_response(),
         Err(detail) => {
             eprintln!("warning: synced get failed ({detail})");
+            sqlite_error_response()
+        }
+    }
+}
+
+// ============================================================================
+// B2-2: owner challenges (Q-B2-04/11/12/13/14/21/22/23).
+// A challenge is a one-time 6-digit code sent to a candidate address
+// through the 6b-1 send, hash-compared on return. The code is
+// generated server-side after the create approval is consumed and
+// never stored, logged, or returned (red line 14): only its sha256
+// lives in the `owner_challenges` fact table (v24). A verified
+// challenge authorizes that candidate's mailbox writes for 10
+// minutes (Q-B2-12) — the read side, `has_verified_challenge`, is
+// a helper only; B2-3 is the first caller.
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct OwnerChallengeCreateDto {
+    candidate_id: Option<String>,
+    idempotency_key: Option<String>,
+    tool_call_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct OwnerChallengeVerifyDto {
+    code: Option<String>,
+    tool_call_id: Option<String>,
+}
+
+/// The create response: the approved shape
+/// ({challenge_id, candidate_id, expires_ms, delivery:
+/// "email"}) plus the send precedent's `replayed`
+/// flag. No code_hash, no code, no address — the
+/// response must not carry anything that lets a reader
+/// verify guesses offline.
+#[derive(Debug, Serialize)]
+pub(crate) struct OwnerChallengeCreateResponse {
+    challenge_id: String,
+    candidate_id: String,
+    expires_ms: i64,
+    delivery: String,
+    replayed: bool,
+}
+
+/// The verify response: the approved shape. The
+/// `verified_ms` is stored on the row (B2-2-J1: the
+/// brief's §4.4 list omits it, but the approved
+/// response shape and the verify readback both need
+/// it stored) and returned here.
+#[derive(Debug, Serialize)]
+pub(crate) struct OwnerChallengeVerifyResponse {
+    challenge_id: String,
+    candidate_id: String,
+    status: String,
+    verified_ms: i64,
+}
+
+/// The create response built from a fact row, replayed
+/// or fresh. The response shape is identical in both
+/// cases (the send precedent: a replay returns the
+/// original row's shape).
+pub(crate) fn challenge_create_response(
+    row: &crate::mail_owner::OwnerChallengeRow,
+    replayed: bool,
+) -> axum::response::Response {
+    Json(OwnerChallengeCreateResponse {
+        challenge_id: row.challenge_id.clone(),
+        candidate_id: row.candidate_id.clone(),
+        expires_ms: row.expires_ms,
+        delivery: "email".to_string(),
+        replayed,
+    })
+    .into_response()
+}
+
+/// The 6b-1 SD3 approval peek, shared by the two
+/// challenge routes: the approval must exist, name
+/// the exact tool, be approved and unconsumed, and
+/// carry the digest the route computed from the same
+/// inputs the approval-request path used. Returns the
+/// approval id on success, else the boxed error
+/// response (the `consume_bound_approval_for_effect`
+/// shape: same 403 `approval_required` /
+/// `approval_rejected` / `approval_binding_mismatch`
+/// and 409 `approval_already_consumed` /
+/// `approval_digest_mismatch`). The peek is
+/// read-only: nothing is burned, so a mismatch
+/// leaves the approval unconsumed for a correct
+/// retry.
+fn peek_bound_approval(
+    state: &AppState,
+    tool: &str,
+    tool_call_id: &Option<String>,
+    digest: &str,
+) -> Result<String, Box<axum::response::Response>> {
+    let forbidden = |error: &str| {
+        Box::new(
+            (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": error })),
+            )
+                .into_response(),
+        )
+    };
+    let conflict = |error: &str| {
+        Box::new(
+            (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({ "error": error })),
+            )
+                .into_response(),
+        )
+    };
+    let Some(approval_id) = tool_call_id.clone() else {
+        return Err(forbidden("approval_required"));
+    };
+    {
+        let approvals = state.approvals.lock().expect("approval lock");
+        let Some(record) = approvals.get(&approval_id) else {
+            return Err(forbidden("approval_required"));
+        };
+        if record.tool != tool {
+            return Err(forbidden("approval_required"));
+        }
+        if record.status == ApprovalStatus::Rejected {
+            return Err(forbidden("approval_rejected"));
+        }
+        if record.status != ApprovalStatus::Approved {
+            return Err(forbidden("approval_required"));
+        }
+        if record.consumed {
+            return Err(conflict("approval_already_consumed"));
+        }
+        match record.operation_digest.as_deref() {
+            // A tool-only approval can never authorize a
+            // digest-bound write.
+            None => {
+                return Err(forbidden("approval_binding_mismatch"));
+            }
+            Some(bound) if bound != digest => {
+                return Err(conflict("approval_digest_mismatch"));
+            }
+            _ => {}
+        }
+    }
+    Ok(approval_id)
+}
+
+/// POST /api/email/owners/challenges (B2-2, Q-B2-04/11/13/14/21/22).
+/// Issues a one-time 6-digit code to a candidate address
+/// through the 6b-1 send and records the challenge row.
+/// Order (the 6b-1 send shape): validate (400s) ->
+/// disconnect gate (409 `source_disconnected`) -> replay
+/// (same key + same digest -> 200 original row,
+/// replayed: true; same key + different digest -> 409
+/// `idempotency_key_conflict`) -> approval peek ->
+/// resolve the candidate via the live enumeration
+/// (unknown -> 404, before planning, so a bad
+/// candidate leaves no orphaned planned row) ->
+/// reuse-or-plan (E2-A V1) -> consume + start ->
+/// generate the code -> `spawn_blocking` source.send
+/// -> record_challenge -> record_sent (the delivery
+/// row) -> re-read the sent row (the create readback)
+/// -> finish Succeeded -> 200. The code is generated
+/// server-side after the approval is consumed, so it
+/// can never be part of the digest. A send failure
+/// writes NO rows (the challenge row is only recorded
+/// after the send succeeds): Timeout -> Unknown (502,
+/// the code may or may not have been delivered, so an
+/// unknown_requires_reconciliation Inbox row is opened
+/// by the transition itself), NotRunning -> Failed
+/// (502 "Mail is not running"), Denied -> Failed (403),
+/// Unavailable -> Failed (501).
+pub(crate) async fn email_owner_challenge_create(
+    State(state): State<AppState>,
+    Json(req): Json<OwnerChallengeCreateDto>,
+) -> impl IntoResponse {
+    if state.sqlite_is_broken() {
+        return sqlite_error_response();
+    }
+    let Some(sqlite) = &state.sqlite else {
+        return sqlite_not_configured();
+    };
+    if state.sqlite_mode() != StateBackend::Sqlite {
+        return sqlite_not_configured();
+    }
+    // 1. Validate.
+    let Some(candidate_id) = req.candidate_id.filter(|id| !id.is_empty()) else {
+        return bad_request("candidate_id is required");
+    };
+    let Some(idempotency_key) = req
+        .idempotency_key
+        .filter(|key| !key.trim().is_empty())
+    else {
+        return bad_request("idempotency_key is required");
+    };
+    let digest = crate::operation_binding::owner_challenge_create_digest(
+        &candidate_id,
+        &idempotency_key,
+    );
+    // 2. Disconnect gate (Q-B2-23): a disconnected
+    // source refuses new challenge creates (reads are
+    // unaffected — the list route has no such gate).
+    if mail_source_disconnected(&state) {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": "source_disconnected"})),
+        )
+            .into_response();
+    }
+    // 3. Idempotency replay BEFORE planning: a
+    // succeeded Effect with this scope is the replay
+    // key (the challenge row carries no key of its
+    // own). Non-succeeded effects fall through to the
+    // normal flow (the send fact-row semantics).
+    {
+        let conn = sqlite.lock().expect("sqlite lock");
+        if let Ok(effects) = sqlite_store::list_effects(&conn) {
+            if let Some(effect) = effects.into_iter().find(|e| {
+                e.capability == "mail-owner"
+                    && e.operation == "challenge-create"
+                    && e.scope == idempotency_key
+            }) {
+                if effect.status == "succeeded" {
+                    if effect.input_digest.as_deref() == Some(digest.as_str()) {
+                        match crate::mail_owner::get_challenge_by_effect(&conn, &effect.effect_id) {
+                            Ok(Some(row)) => return challenge_create_response(&row, true),
+                            _ => {
+                                return (
+                                    StatusCode::CONFLICT,
+                                    Json(serde_json::json!({
+                                        "error": "effect_idempotency_replay",
+                                        "effect_id": effect.effect_id,
+                                        "status": effect.status,
+                                    })),
+                                )
+                                    .into_response();
+                            }
+                        }
+                    }
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({"error": "idempotency_key_conflict"})),
+                    )
+                        .into_response();
+                }
+            }
+        }
+    }
+    // 4. Approval peek.
+    let approval_id = match peek_bound_approval(
+        &state,
+        "mail-owner.challenge-create",
+        &req.tool_call_id,
+        &digest,
+    ) {
+        Ok(id) => id,
+        Err(response) => return *response,
+    };
+    // 5. Resolve the candidate: live enumeration; the
+    // address comes from here, never from the request
+    // (the digest binds the candidate id, not the
+    // address). Unknown -> 404, before any planning,
+    // so a bad candidate leaves no orphaned row and
+    // the approval stays unconsumed.
+    let candidate = {
+        let candidates = match state.mail_source.owner_candidates() {
+            Ok(candidates) => candidates,
+            Err(err) => return mail_error_response(err, "owner candidates"),
+        };
+        match candidates
+            .into_iter()
+            .find(|c| c.candidate_id == candidate_id)
+        {
+            Some(candidate) => candidate,
+            None => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({"error": "unknown candidate"})),
+                )
+                    .into_response();
+            }
+        }
+    };
+    // 6. Reuse-or-plan (E2-A V1) — the same shape as
+    // send's step 5, over the same scope.
+    let (execution_id, effect) = match effect_for_approval(&state, &approval_id, Some(&digest)) {
+        Some(effect) => match effect.status.as_str() {
+            "planned" | "authorized" => {
+                let Some(execution_id) = effect.execution_id.clone() else {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({"error": "effect_idempotency_unavailable"})),
+                    )
+                        .into_response();
+                };
+                (execution_id, effect)
+            }
+            "succeeded" => {
+                // Terminal with an unconsumed approval:
+                // the replay check above should have
+                // caught this; fall back to the row.
+                let conn = sqlite.lock().expect("sqlite lock");
+                match crate::mail_owner::get_challenge_by_effect(&conn, &effect.effect_id) {
+                    Ok(Some(row)) => return challenge_create_response(&row, true),
+                    _ => {
+                        return (
+                            StatusCode::CONFLICT,
+                            Json(serde_json::json!({
+                                "error": "effect_idempotency_replay",
+                                "effect_id": effect.effect_id,
+                                "status": effect.status,
+                            })),
+                        )
+                            .into_response();
+                    }
+                }
+            }
+            _ => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "error": "effect_not_ready",
+                        "effect_id": effect.effect_id,
+                        "status": effect.status,
+                    })),
+                )
+                    .into_response();
+            }
+        },
+        None => {
+            let execution = create_execution_with_binding(&state, None, None, None, None, None);
+            create_write_mandate(&state, &execution.execution_id, "mail-owner.challenge-create");
+            match ledger_entry(
+                &state,
+                Some(execution.execution_id.clone()),
+                "mail-owner",
+                "challenge-create",
+                &idempotency_key,
+                Some(digest.clone()),
+                Some(approval_id.clone()),
+            ) {
+                LedgerEntryDecision::Entered(entry) => (entry.execution_id, entry.effect),
+                LedgerEntryDecision::Replay(other) => {
+                    let conn = sqlite.lock().expect("sqlite lock");
+                    match crate::mail_owner::get_challenge_by_effect(&conn, &other.effect_id) {
+                        Ok(Some(row)) => return challenge_create_response(&row, true),
+                        _ => {
+                            return (
+                                StatusCode::CONFLICT,
+                                Json(serde_json::json!({
+                                    "error": "effect_idempotency_replay",
+                                    "effect_id": other.effect_id,
+                                    "status": other.status,
+                                })),
+                            )
+                                .into_response();
+                        }
+                    }
+                }
+                LedgerEntryDecision::Blocked(other) => {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({
+                            "error": "effect_idempotency_blocked",
+                            "effect_id": other.effect_id,
+                            "status": other.status,
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+    };
+    // 7. Consume + start (the same shape as send's
+    // steps 6-7). The code is generated only after
+    // this point, so it can never be part of the
+    // digest the approval bound to.
+    if let Err(response) = consume_bound_approval_for_effect(
+        &state,
+        "mail-owner.challenge-create",
+        &req.tool_call_id,
+        &digest,
+        Some(&effect.effect_id),
+    ) {
+        return *response;
+    }
+    if let Err(response) = start_bound_effect(&state, &effect) {
+        return *response;
+    }
+    // 8. Generate the code and send it through the
+    // 6b-1 send, outside the SQLite lock. The send
+    // key is derived (`challenge-create:{key}`) so a
+    // delivery can never collide with a direct send
+    // reusing the same key string; the challenge
+    // Effect still carries the bare key as scope.
+    let code = crate::mail_owner::generate_challenge_code();
+    let code_hash = crate::mail_owner::challenge_code_hash(&code);
+    let send_address = candidate.address.clone();
+    let send_subject = crate::mail_owner::challenge_subject().to_string();
+    let send_body = crate::mail_owner::challenge_body(&code);
+    let source = Arc::clone(&state.mail_source);
+    let send_result = tokio::task::spawn_blocking(move || {
+        source.send(&[send_address], &send_subject, &send_body)
+    })
+    .await;
+    let outcome = match send_result {
+        Ok(result) => result,
+        Err(_) => Err(MailError::Timeout),
+    };
+    let policy_version = current_policy_version_id(&state).unwrap_or_default();
+    let address_hash = crate::mail_owner::challenge_address_hash(&candidate.address);
+    match outcome {
+        Ok(sent) => {
+            // Record the challenge row + created event
+            // FIRST, then the delivery row + mail.sent
+            // event, then finish the Effect: a
+            // succeeded Effect must never exist
+            // without its fact rows.
+            let expires_ms = now_ms() as i64 + crate::mail_owner::CHALLENGE_TTL_MS;
+            let mut conn = sqlite.lock().expect("sqlite lock");
+            let recorded = crate::mail_owner::record_challenge(
+                &mut conn,
+                &candidate_id,
+                &address_hash,
+                &code_hash,
+                expires_ms,
+                &effect.effect_id,
+                &policy_version,
+                &state.origin_device_id,
+            );
+            match recorded {
+                Ok(row) => {
+                    drop(conn);
+                    let send_key = crate::mail_owner::challenge_send_key(&idempotency_key);
+                    let sent_ms = now_ms() as i64;
+                    let body_hash = crate::mail_send::mail_body_hash(
+                        &crate::mail_owner::challenge_body(&code),
+                    );
+                    let mut conn = sqlite.lock().expect("sqlite lock");
+                    match crate::mail_send::record_sent(
+                        &mut conn,
+                        sent.native_id.as_deref(),
+                        &send_key,
+                        std::slice::from_ref(&candidate.address),
+                        crate::mail_owner::challenge_subject(),
+                        &body_hash,
+                        sent_ms,
+                        &effect.effect_id,
+                        &execution_id,
+                        &policy_version,
+                        &state.origin_device_id,
+                    ) {
+                        Ok(sent_row) => {
+                            match crate::mail_send::get_sent_message(&conn, &sent_row.sent_id) {
+                                Ok(Some(_)) => {
+                                    drop(conn);
+                                    match ledger_entry_finish(
+                                        &state,
+                                        &effect.effect_id,
+                                        LedgerOutcome::Succeeded,
+                                    ) {
+                                        Ok(_) => challenge_create_response(&row, false),
+                                        Err(_) => {
+                                            eprintln!(
+                                                "warning: challenge finish failed (effect {})",
+                                                effect.effect_id
+                                            );
+                                            (
+                                                StatusCode::INTERNAL_SERVER_ERROR,
+                                                Json(serde_json::json!({
+                                                    "error": "effect_transition_failed",
+                                                    "effect_id": effect.effect_id
+                                                })),
+                                            )
+                                                .into_response()
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    drop(conn);
+                                    let _ = ledger_entry_finish(
+                                        &state,
+                                        &effect.effect_id,
+                                        LedgerOutcome::Failed,
+                                    );
+                                    sqlite_error_response()
+                                }
+                            }
+                        }
+                        Err(detail) => {
+                            eprintln!("warning: challenge delivery record failed ({detail})");
+                            drop(conn);
+                            let _ = ledger_entry_finish(
+                                &state,
+                                &effect.effect_id,
+                                LedgerOutcome::Failed,
+                            );
+                            sqlite_error_response()
+                        }
+                    }
+                }
+                Err(detail) => {
+                    eprintln!("warning: challenge record failed ({detail})");
+                    drop(conn);
+                    let _ = ledger_entry_finish(
+                        &state,
+                        &effect.effect_id,
+                        LedgerOutcome::Failed,
+                    );
+                    sqlite_error_response()
+                }
+            }
+        }
+        Err(err) => {
+            // Same mapping as send. Only a killed /
+            // ambiguous script run is Unknown (the code
+            // may or may not have been delivered, so an
+            // unknown_requires_reconciliation Inbox row
+            // is opened by the transition itself). Every
+            // other gateway-side failure is Failed, and
+            // no challenge row is written — a pending
+            // challenge whose code never arrived is
+            // useless, and the retry supersedes nothing.
+            let (status, error, outcome) = match err {
+                MailError::Timeout => (
+                    StatusCode::BAD_GATEWAY,
+                    "mail source error",
+                    LedgerOutcome::Unknown,
+                ),
+                MailError::NotRunning => (
+                    StatusCode::BAD_GATEWAY,
+                    "Mail is not running",
+                    LedgerOutcome::Failed,
+                ),
+                MailError::Denied => (
+                    StatusCode::FORBIDDEN,
+                    "mail automation denied",
+                    LedgerOutcome::Failed,
+                ),
+                MailError::Unavailable(reason) => {
+                    let _ = ledger_entry_finish(
+                        &state,
+                        &effect.effect_id,
+                        LedgerOutcome::Failed,
+                    );
+                    return (
+                        StatusCode::NOT_IMPLEMENTED,
+                        Json(serde_json::json!({"error": reason, "effect_id": effect.effect_id})),
+                    )
+                        .into_response();
+                }
+                _ => (
+                    StatusCode::BAD_GATEWAY,
+                    "mail source error",
+                    LedgerOutcome::Failed,
+                ),
+            };
+            let _ = ledger_entry_finish(&state, &effect.effect_id, outcome);
+            (
+                status,
+                Json(serde_json::json!({"error": error, "effect_id": effect.effect_id})),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// POST /api/email/owners/challenges/{challenge_id}/verify (B2-2,
+/// Q-B2-04/11/12/13/14/21/22). Compares the typed code
+/// against the stored hash and, on match, marks the
+/// challenge verified. Order: validate (400) ->
+/// disconnect gate (409 `source_disconnected`) ->
+/// load the challenge (unknown id -> 409
+/// `challenge_mismatch`, indistinguishable from a
+/// wrong code) -> terminal states (verified/consumed
+/// -> 409 `challenge_consumed`; expired or past
+/// `expires_ms` -> 409 `challenge_expired`) ->
+/// approval peek -> compare the code (wrong code ->
+/// 409 `challenge_mismatch`, attempts+1 persisted,
+/// 3rd wrong code -> 409 `challenge_locked`; a wrong
+/// code creates NO Effect and burns NO approval — the
+/// 6b-1 digest-mismatch precedent) -> reuse-or-plan
+/// (E2-A V1) -> consume + start -> mark_verified
+/// (row + event in one tx; the returned row IS the
+/// readback) -> finish Succeeded -> 200.
+pub(crate) async fn email_owner_challenge_verify(
+    State(state): State<AppState>,
+    axum::extract::Path(challenge_id): axum::extract::Path<String>,
+    Json(req): Json<OwnerChallengeVerifyDto>,
+) -> impl IntoResponse {
+    if state.sqlite_is_broken() {
+        return sqlite_error_response();
+    }
+    let Some(sqlite) = &state.sqlite else {
+        return sqlite_not_configured();
+    };
+    if state.sqlite_mode() != StateBackend::Sqlite {
+        return sqlite_not_configured();
+    }
+    // 1. Validate.
+    let Some(code) = req.code.filter(|code| !code.is_empty()) else {
+        return bad_request("code is required");
+    };
+    let code_hash = crate::mail_owner::challenge_code_hash(&code);
+    let digest =
+        crate::operation_binding::owner_challenge_verify_digest(&challenge_id, &code_hash);
+    // 2. Disconnect gate (Q-B2-23): a disconnected
+    // source refuses new verifies (reads are
+    // unaffected).
+    if mail_source_disconnected(&state) {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": "source_disconnected"})),
+        )
+            .into_response();
+    }
+    // 3. Load the challenge. Unknown id is
+    // indistinguishable from a wrong code (red line
+    // 14: no enumeration oracle) — 409
+    // `challenge_mismatch`, before any approval is
+    // touched.
+    let row = {
+        let conn = sqlite.lock().expect("sqlite lock");
+        match crate::mail_owner::get_challenge(&conn, &challenge_id) {
+            Ok(Some(row)) => row,
+            Ok(None) => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({"error": "challenge_mismatch"})),
+                )
+                    .into_response();
+            }
+            Err(detail) => {
+                eprintln!("warning: challenge load failed ({detail})");
+                return sqlite_error_response();
+            }
+        }
+    };
+    // 4. Terminal states need no approval and no second
+    // Effect: already verified/consumed -> 409
+    // `challenge_consumed`; expired (stored or
+    // read-time) -> 409 `challenge_expired`.
+    if row.status == "verified" || row.status == "consumed" {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": "challenge_consumed"})),
+        )
+            .into_response();
+    }
+    if row.status == "expired" || now_ms() as i64 > row.expires_ms {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": "challenge_expired"})),
+        )
+            .into_response();
+    }
+    // 5. Approval peek.
+    let approval_id = match peek_bound_approval(
+        &state,
+        "mail-owner.challenge-verify",
+        &req.tool_call_id,
+        &digest,
+    ) {
+        Ok(id) => id,
+        Err(response) => return *response,
+    };
+    // 6. Compare the code BEFORE planning: a wrong code
+    // is a content mismatch — no Effect, no consumed
+    // approval (the 6b-1 digest-mismatch precedent).
+    // Only the attempts counter moves.
+    if code_hash != row.code_hash {
+        let mut conn = sqlite.lock().expect("sqlite lock");
+        match crate::mail_owner::record_failed_attempt(&mut conn, &challenge_id) {
+            Ok(updated) => {
+                if updated.attempts >= updated.max_attempts {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({"error": "challenge_locked"})),
+                    )
+                        .into_response();
+                }
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({"error": "challenge_mismatch"})),
+                )
+                    .into_response();
+            }
+            Err(detail) => {
+                eprintln!("warning: challenge attempt record failed ({detail})");
+                return sqlite_error_response();
+            }
+        }
+    }
+    // 7. Reuse-or-plan (E2-A V1) — the same shape as
+    // send's step 5, over the challenge id as scope.
+    // (The verify Execution has no fact row to record,
+    // so its id is unused here — the Effect is the
+    // only audit trail besides the row + event.)
+    let (_, effect) = match effect_for_approval(&state, &approval_id, Some(&digest)) {
+        Some(effect) => match effect.status.as_str() {
+            "planned" | "authorized" => {
+                let Some(execution_id) = effect.execution_id.clone() else {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({"error": "effect_idempotency_unavailable"})),
+                    )
+                        .into_response();
+                };
+                (execution_id, effect)
+            }
+            "succeeded" => {
+                // Terminal with an unconsumed approval:
+                // a succeeded verify Effect means this
+                // challenge was already verified — the
+                // readback is the fact, not the replay.
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({"error": "challenge_consumed"})),
+                )
+                    .into_response();
+            }
+            _ => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "error": "effect_not_ready",
+                        "effect_id": effect.effect_id,
+                        "status": effect.status,
+                    })),
+                )
+                    .into_response();
+            }
+        },
+        None => {
+            let execution = create_execution_with_binding(&state, None, None, None, None, None);
+            create_write_mandate(&state, &execution.execution_id, "mail-owner.challenge-verify");
+            match ledger_entry(
+                &state,
+                Some(execution.execution_id.clone()),
+                "mail-owner",
+                "challenge-verify",
+                &challenge_id,
+                Some(digest.clone()),
+                Some(approval_id.clone()),
+            ) {
+                LedgerEntryDecision::Entered(entry) => (entry.execution_id, entry.effect),
+                LedgerEntryDecision::Replay(other) => {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({
+                            "error": "effect_idempotency_replay",
+                            "effect_id": other.effect_id,
+                            "status": other.status,
+                        })),
+                    )
+                        .into_response();
+                }
+                LedgerEntryDecision::Blocked(other) => {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({
+                            "error": "effect_idempotency_blocked",
+                            "effect_id": other.effect_id,
+                            "status": other.status,
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+    };
+    // 8. Consume + start (the same shape as send's
+    // steps 6-7).
+    if let Err(response) = consume_bound_approval_for_effect(
+        &state,
+        "mail-owner.challenge-verify",
+        &req.tool_call_id,
+        &digest,
+        Some(&effect.effect_id),
+    ) {
+        return *response;
+    }
+    if let Err(response) = start_bound_effect(&state, &effect) {
+        return *response;
+    }
+    // 9. Mark verified (row + event in one tx) — the
+    // returned row IS the readback — then finish. A
+    // challenge that is no longer pending (a
+    // concurrent verify won the race) fails in
+    // `mark_verified` and maps to 409
+    // `challenge_consumed`, never a second verify.
+    let verified_ms = now_ms() as i64;
+    let mut conn = sqlite.lock().expect("sqlite lock");
+    match crate::mail_owner::mark_verified(&mut conn, &challenge_id, verified_ms, &state.origin_device_id) {
+        Ok(updated) => {
+            if updated.status != "verified" || updated.verified_ms.is_none() {
+                drop(conn);
+                let _ = ledger_entry_finish(&state, &effect.effect_id, LedgerOutcome::Failed);
+                return sqlite_error_response();
+            }
+            let verified_ms = updated.verified_ms.unwrap_or(verified_ms);
+            drop(conn);
+            match ledger_entry_finish(&state, &effect.effect_id, LedgerOutcome::Succeeded) {
+                Ok(_) => Json(OwnerChallengeVerifyResponse {
+                    challenge_id: updated.challenge_id,
+                    candidate_id: updated.candidate_id,
+                    status: updated.status,
+                    verified_ms,
+                })
+                .into_response(),
+                Err(_) => {
+                    eprintln!(
+                        "warning: challenge verify finish failed (effect {})",
+                        effect.effect_id
+                    );
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({
+                            "error": "effect_transition_failed",
+                            "effect_id": effect.effect_id
+                        })),
+                    )
+                        .into_response()
+                }
+            }
+        }
+        Err(detail) => {
+            eprintln!("warning: challenge verify failed ({detail})");
+            drop(conn);
+            let _ = ledger_entry_finish(&state, &effect.effect_id, LedgerOutcome::Failed);
+            if detail.contains("not pending") {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({"error": "challenge_consumed"})),
+                )
+                    .into_response();
+            }
             sqlite_error_response()
         }
     }

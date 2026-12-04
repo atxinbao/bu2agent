@@ -103,6 +103,13 @@ impl ToolRegistry {
         // E2-D: poll-only wait for a run, no approval; the
         // wait dispatches nothing and records no Effect.
         registry.tools.push(ToolSpec { name: "worker.wait".to_string(), requires_approval: false, capability: "worker".to_string() });
+        // B2-2: the owner challenge tools are
+        // approval-gated like mail.send (digest-bound
+        // writes, Q-B2-14/21). This registry is the
+        // tool-list surface, not the loop whitelist —
+        // B2-2 adds no loop write tools (Q-B2-24).
+        registry.tools.push(ToolSpec { name: "mail-owner.challenge-create".to_string(), requires_approval: true, capability: "mail".to_string() });
+        registry.tools.push(ToolSpec { name: "mail-owner.challenge-verify".to_string(), requires_approval: true, capability: "mail".to_string() });
         registry
     }
 

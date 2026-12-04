@@ -1,12 +1,18 @@
 // Mail view: email read surface, batch 1 (Task 22,
 // option A) + D1-6a manual incremental sync + D1-6b-1
-// real send + D1-6b-3 delete. Threads list -> thread
+// real send + D1-6b-3 delete + B2-2 owner challenges
+// (create/verify). Threads list -> thread
 // messages -> message reading -> attachment download.
 // Send goes through the digest-bound approval flow
 // (approval_request -> decide -> send); delete goes
 // through the same flow (approval_request -> decide ->
 // delete) and is Trash only — never permanently
-// deleted.
+// deleted. Challenges go through the same flow twice:
+// create (approval binds candidate + idempotency key,
+// the code is generated server-side) then verify
+// (approval binds challenge id + sha256 of the typed
+// code — the code itself never leaves the view except
+// as the verify call's body).
 // The sync button is a manual trigger: it records the
 // inbox first 50 into local SQLite (body hash only,
 // never body text); there is no auto-trigger — that
@@ -31,6 +37,10 @@ import type {
   MailboxSetup,
   MessageView,
   OwnerCandidate,
+  OwnerChallengeCreate,
+  OwnerChallengeCreateInput,
+  OwnerChallengeVerify,
+  OwnerChallengeVerifyInput,
   SendMailInput,
   SentMessage,
   SyncedMessage,
@@ -56,12 +66,45 @@ function newIdempotencyKey(): string {
   return `key-${Date.now()}-${Math.floor(Math.random() * 1e9)}`;
 }
 
+// B2-2: sha256 hex of the typed code, for the verify
+// approval (the notes.append `base_body_hash`
+// precedent: a client-presented hash as a digest
+// input). The code itself never enters the approval
+// request — only this hash.
+async function sha256Hex(text: string): Promise<string> {
+  const data = new TextEncoder().encode(text);
+  const digest = await crypto.subtle.digest("SHA-256", data);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
 interface PendingSend {
   to: string[];
   subject: string;
   body: string;
   idempotencyKey: string;
   toolCallId: string;}
+
+// B2-2: a challenge-create approval awaiting the
+// user's decision in this view. The key is frozen at
+// request time: the create binds this exact key.
+interface PendingChallengeCreate {
+  candidateId: string;
+  address: string;
+  idempotencyKey: string;
+  toolCallId: string;
+}
+
+// B2-2: a challenge-verify approval awaiting the
+// user's decision. The code is kept only until the
+// verify call returns, then cleared.
+interface PendingChallengeVerify {
+  challengeId: string;
+  code: string;
+  codeHash: string;
+  toolCallId: string;
+}
 
 interface PendingDelete {
   messageId: string;
@@ -99,6 +142,11 @@ export function MailView({
   const [subjectInput, setSubjectInput] = useState("");
   const [bodyInput, setBodyInput] = useState("");
   const [pendingSend, setPendingSend] = useState<PendingSend | null>(null);
+  const [pendingChallenge, setPendingChallenge] = useState<PendingChallengeCreate | null>(null);
+  const [challenge, setChallenge] = useState<OwnerChallengeCreate | null>(null);
+  const [challengeCode, setChallengeCode] = useState("");
+  const [pendingVerify, setPendingVerify] = useState<PendingChallengeVerify | null>(null);
+  const [challengeResult, setChallengeResult] = useState<OwnerChallengeVerify | null>(null);
 
   async function refresh() {
     setBusy(true);
@@ -206,6 +254,151 @@ export function MailView({
     try {
       await agent.decideApproval(pendingSend.toolCallId, "reject");
       setPendingSend(null);
+    } catch (err) {
+      setError(errText(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // B2-2 challenge-create flow: request a
+  // digest-bound approval for this exact create
+  // (candidate + idempotency key), decide in this
+  // view, then create with the decided approval id.
+  // The key is frozen at request time: the create
+  // binds this exact key. The code is generated
+  // server-side — this view never sees it until the
+  // user reads it from their own mailbox.
+  async function requestChallengeApproval(candidate: OwnerCandidate) {
+    const idempotencyKey = newIdempotencyKey();
+    setBusy(true);
+    setError(null);
+    try {
+      const request = await agent.requestApproval("mail-owner.challenge-create", {
+        candidate_id: candidate.candidateId,
+        idempotency_key: idempotencyKey,
+      });
+      if (!request.tool_call_id) {
+        setError("审批请求未返回 tool_call_id。");
+        return;
+      }
+      setPendingChallenge({
+        candidateId: candidate.candidateId,
+        address: candidate.address,
+        idempotencyKey,
+        toolCallId: request.tool_call_id,
+      });
+    } catch (err) {
+      setError(errText(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function approveAndCreateChallenge() {
+    if (pendingChallenge === null) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await agent.decideApproval(pendingChallenge.toolCallId, "approve");
+      const input: OwnerChallengeCreateInput = {
+        candidateId: pendingChallenge.candidateId,
+        idempotencyKey: pendingChallenge.idempotencyKey,
+        toolCallId: pendingChallenge.toolCallId,
+      };
+      const created = await email.createChallenge(input);
+      setChallenge(created);
+      setChallengeResult(null);
+      setPendingChallenge(null);
+      setCandidates(await email.listOwnerCandidates());
+    } catch (err) {
+      setError(errText(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function rejectChallengeCreate() {
+    if (pendingChallenge === null) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await agent.decideApproval(pendingChallenge.toolCallId, "reject");
+      setPendingChallenge(null);
+    } catch (err) {
+      setError(errText(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // B2-2 challenge-verify flow: the typed code is
+  // hashed in this view (crypto.subtle) and the
+  // approval binds the challenge id + that hash — the
+  // code itself never enters the approval request.
+  // Decide in this view, then verify with the decided
+  // approval id. The code is cleared as soon as the
+  // call returns.
+  async function requestVerifyApproval() {
+    if (challenge === null || challengeCode === "") {
+      setError("请先输入验证码。");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const codeHash = await sha256Hex(challengeCode);
+      const request = await agent.requestApproval("mail-owner.challenge-verify", {
+        challenge_id: challenge.challengeId,
+        code_hash: codeHash,
+      });
+      if (!request.tool_call_id) {
+        setError("审批请求未返回 tool_call_id。");
+        return;
+      }
+      setPendingVerify({
+        challengeId: challenge.challengeId,
+        code: challengeCode,
+        codeHash,
+        toolCallId: request.tool_call_id,
+      });
+    } catch (err) {
+      setError(errText(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function approveAndVerify() {
+    if (pendingVerify === null) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await agent.decideApproval(pendingVerify.toolCallId, "approve");
+      const input: OwnerChallengeVerifyInput = {
+        code: pendingVerify.code,
+        toolCallId: pendingVerify.toolCallId,
+      };
+      const result = await email.verifyChallenge(pendingVerify.challengeId, input);
+      setChallengeResult(result);
+      setPendingVerify(null);
+      setChallengeCode("");
+      setCandidates(await email.listOwnerCandidates());
+    } catch (err) {
+      setError(errText(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function rejectVerify() {
+    if (pendingVerify === null) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await agent.decideApproval(pendingVerify.toolCallId, "reject");
+      setPendingVerify(null);
+      setChallengeCode("");
     } catch (err) {
       setError(errText(err));
     } finally {
@@ -509,9 +702,72 @@ export function MailView({
             <li key={c.candidateId}>
               {c.name ? `${c.name} ` : ""}
               {c.address}（{c.verified ? "已验证" : "未验证"}）
+              {!c.verified && (
+                <button
+                  type="button"
+                  onClick={() => void requestChallengeApproval(c)}
+                  disabled={busy}
+                >
+                  发送验证码
+                </button>
+              )}
             </li>
           ))}
         </ul>
+      )}
+      {pendingChallenge !== null && (
+        <div>
+          <p>
+            验证码将发送到 {pendingChallenge.address}，10 分钟内有效。确认发送？
+          </p>
+          <div className="row">
+            <button type="button" onClick={() => void approveAndCreateChallenge()} disabled={busy}>
+              确认发送
+            </button>{" "}
+            <button type="button" onClick={() => void rejectChallengeCreate()} disabled={busy}>
+              取消
+            </button>
+          </div>
+        </div>
+      )}
+      {challenge !== null && (
+        <div>
+          <p>
+            验证码已发送到该邮箱，{new Date(challenge.expiresMs).toLocaleTimeString()}
+            前有效。
+          </p>
+          <div className="row">
+            <input
+              type="text"
+              value={challengeCode}
+              onChange={(e) => setChallengeCode(e.target.value)}
+              placeholder="输入 6 位验证码"
+              disabled={busy}
+            />{" "}
+            <button type="button" onClick={() => void requestVerifyApproval()} disabled={busy}>
+              验证
+            </button>
+          </div>
+        </div>
+      )}
+      {pendingVerify !== null && (
+        <div>
+          <p>确认验证该验证码？验证通过后，该地址的邮箱写入在 10 分钟内获得授权。</p>
+          <div className="row">
+            <button type="button" onClick={() => void approveAndVerify()} disabled={busy}>
+              确认验证
+            </button>{" "}
+            <button type="button" onClick={() => void rejectVerify()} disabled={busy}>
+              取消
+            </button>
+          </div>
+        </div>
+      )}
+      {challengeResult !== null && (
+        <p>
+          {challengeResult.candidateId} 已验证
+          （{new Date(challengeResult.verifiedMs).toLocaleTimeString()}）。
+        </p>
       )}
       <div className="row">
         <button type="button" onClick={() => void refresh()} disabled={busy}>
