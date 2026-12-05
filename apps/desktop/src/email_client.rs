@@ -1,6 +1,7 @@
 //! Email client: Rust shell -> Mock Gateway email read
 //! surface (Task 22, batch 1, option A) + the B2-2
-//! owner-challenge write surface (create/verify).
+//! owner-challenge write surface (create/verify) + the
+//! B2-3 mailbox-create write surface (create + readers).
 //!
 //! Read-only: mailbox, mailbox/setup, owner-candidates,
 //! threads list/get, message get, attachment download.
@@ -91,6 +92,57 @@ pub struct OwnerChallengeVerify {
     pub candidate_id: String,
     pub status: String,
     pub verified_ms: i64,
+}
+
+/// B2-3: the mailbox-create request (the gateway
+/// route's DTO shape). `candidate_id` is optional —
+/// absent, the gateway resolves the default via
+/// `mailbox()` first address (Q-B2-15 (a)).
+/// `parent_mailbox_id` is the parent `mbox-N`, or
+/// absent for a top-level folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailboxCreateInput {
+    pub candidate_id: Option<String>,
+    pub name: String,
+    pub parent_mailbox_id: Option<String>,
+    pub idempotency_key: String,
+    pub tool_call_id: String,
+}
+
+/// B2-3: the mailbox-create response (the approved
+/// shape + the send precedent's `replayed` flag). The
+/// name is the folder the caller just presented (the
+/// 6b-1 `sent_row_response` precedent returns the full
+/// row, subject included; the readers return the row
+/// too) — the "name plaintext only in the fact table"
+/// rule governs storage and events, not this echo.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailboxCreate {
+    pub mailbox_id: String,
+    pub candidate_id: String,
+    pub name: String,
+    pub parent_mailbox_id: Option<String>,
+    pub created_ms: i64,
+    pub replayed: bool,
+}
+
+/// B2-3: one created folder row, as the list/detail
+/// readers return it. `account_id` holds the
+/// candidate id (Q-B2-15); `native_id` is always null
+/// in B2-3 (the B2-0 probe proved it unreadable).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailboxRow {
+    pub mailbox_id: String,
+    pub source_id: String,
+    pub native_id: Option<String>,
+    pub account_id: String,
+    pub name: String,
+    pub parent_mailbox_id: Option<String>,
+    pub idempotency_key: String,
+    pub effect_id: String,
+    pub policy_version: String,
+    pub created_ms: i64,
+    pub origin_device_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -279,6 +331,39 @@ impl EmailClient {
             &format!("/api/email/owners/challenges/{challenge_id}/verify"),
             &body,
         )?)
+    }
+
+    /// B2-3: create one mail folder (approval_request
+    /// -> decide -> this). Long-timeout client (the
+    /// F-1 reason: the gateway-side create + readback
+    /// run AppleScript and can take up to 30 s). The
+    /// gateway's `replayed` flag is decoded; the row
+    /// is the fact record.
+    pub fn create_mailbox(
+        &self,
+        input: &MailboxCreateInput,
+    ) -> std::result::Result<MailboxCreate, AgentError> {
+        let body = serde_json::to_string(input)
+            .map_err(|_| crate::http_client::transport_error("cannot encode mailbox create"))?;
+        Ok(self.sync_http.post_json("/api/email/mailbox", &body)?)
+    }
+
+    /// B2-3: list created folders, oldest first. A
+    /// plain read like `list_owner_candidates`, same
+    /// 10 s client.
+    pub fn list_mailboxes(&self) -> std::result::Result<Vec<MailboxRow>, AgentError> {
+        Ok(self.http.get_json("/api/email/mailboxes")?)
+    }
+
+    /// B2-3: one created folder by `mbox-N`. A plain
+    /// read like `list_mailboxes`, same 10 s client.
+    pub fn get_mailbox(
+        &self,
+        mailbox_id: &str,
+    ) -> std::result::Result<MailboxRow, AgentError> {
+        Ok(self
+            .http
+            .get_json(&format!("/api/email/mailboxes/{mailbox_id}"))?)
     }
 
     pub fn mailbox_setup(&self) -> std::result::Result<MailboxSetup, AgentError> {

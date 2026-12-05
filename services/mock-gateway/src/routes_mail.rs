@@ -1,4 +1,4 @@
-//! Mail routes: /api/email (16).
+//! Mail routes: /api/email (19).
 //!
 //! The handlers moved here from `server.rs` (FU-5 S-9h, the last
 //! batch of the server.rs split). After this batch `server.rs`
@@ -2019,6 +2019,634 @@ pub(crate) async fn email_owner_challenge_verify(
                 )
                     .into_response();
             }
+            sqlite_error_response()
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct MailboxCreateDto {
+    // All five fields are Option so a missing field is
+    // the route's own 400 (not the extractor's 422):
+    // "no key → 400" must hold however the client
+    // forgets the key. `candidate_id` is optional
+    // (Q-B2-15 (a)): absent, the route resolves the
+    // default via `mailbox()` first address.
+    candidate_id: Option<String>,
+    name: Option<String>,
+    parent_mailbox_id: Option<String>,
+    idempotency_key: Option<String>,
+    tool_call_id: Option<String>,
+}
+
+/// The create response: the approved shape
+/// ({mailbox_id, candidate_id, parent_mailbox_id,
+/// created_ms}) plus the send precedent's `replayed`
+/// flag. No `name`, no address — B2-3-J1 (the task
+/// red line: the folder name lives in the `mailboxes`
+/// fact table only, never in a write response; the
+/// caller already holds the name it presented, and
+/// the list/detail readers return the row).
+#[derive(Debug, Serialize)]
+pub(crate) struct MailboxCreateResponse {
+    mailbox_id: String,
+    candidate_id: String,
+    name: String,
+    parent_mailbox_id: Option<String>,
+    created_ms: i64,
+    replayed: bool,
+}
+
+/// The create response built from a fact row, replayed
+/// or fresh. The response shape is identical in both
+/// cases (the send precedent: a replay returns the
+/// original row's shape).
+pub(crate) fn mailbox_create_response(
+    row: &crate::mailbox_store::MailboxRow,
+    replayed: bool,
+) -> axum::response::Response {
+    Json(MailboxCreateResponse {
+        mailbox_id: row.mailbox_id.clone(),
+        candidate_id: row.account_id.clone(),
+        name: row.name.clone(),
+        parent_mailbox_id: row.parent_mailbox_id.clone(),
+        created_ms: row.created_ms,
+        replayed,
+    })
+    .into_response()
+}
+
+/// B2-3: create one mail folder (Q-B2-03/04/15/16/17/
+/// 21/22/23). The write flow, step by step (the
+/// challenge-create / send shape, adapted for the
+/// optional candidate id — B2-3-J2: candidate +
+/// parent resolution run BEFORE the digest / replay /
+/// peek, because the digest binds the RESOLVED
+/// candidate id; with a presented candidate id the
+/// observable order is the brief's: validate (400s)
+/// -> disconnect gate (409 `source_disconnected`) ->
+/// resolve candidate (live enumeration, unknown ->
+/// 404; default -> `mailbox()` first address ->
+/// `candidate_id_for`; no account -> 404 `unknown
+/// candidate`; Mail not running -> 502) -> resolve
+/// parent (unknown `mbox-N` -> 404 `unknown parent
+/// mailbox`; different account than this candidate ->
+/// 400 `parent_mailbox_mismatch`) -> digest -> fact-row
+/// replay (same key + same content -> 200 original
+/// row, replayed: true; same key + different content
+/// -> 409 `idempotency_key_conflict`) -> approval peek
+/// -> verified gate (`has_verified_challenge`, none or
+/// expired -> 409 `owner_not_verified`) -> same-name
+/// check (enumerate that account's folder names, same
+/// -> 409 `mailbox_exists`) -> reuse-or-plan (E2-A V1)
+/// -> consume + start -> source create
+/// (`spawn_blocking`, the send shape) -> record row +
+/// event -> readback (enumerate names, present counts;
+/// absent or list error -> Effect Failed + 409
+/// `effect_no_readback`, never fabricate) -> finish
+/// -> 200. Source errors map the send way: Timeout ->
+/// Unknown (502, an unknown_requires_reconciliation
+/// Inbox row opens by the transition itself),
+/// NotRunning -> Failed (502 "Mail is not running"),
+/// Denied -> Failed (403), Unavailable -> Failed
+/// (501), anything else -> Failed (502).
+pub(crate) async fn email_mailbox_create(
+    State(state): State<AppState>,
+    Json(req): Json<MailboxCreateDto>,
+) -> impl IntoResponse {
+    if state.sqlite_is_broken() {
+        return sqlite_error_response();
+    }
+    let Some(sqlite) = &state.sqlite else {
+        return sqlite_not_configured();
+    };
+    if state.sqlite_mode() != StateBackend::Sqlite {
+        return sqlite_not_configured();
+    }
+    // 1. Validate: name (trimmed, non-empty) +
+    // idempotency key (non-empty after trim) are
+    // required; an empty parent id counts as absent
+    // (top-level).
+    let Some(name) = req.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) else {
+        return bad_request("name is required");
+    };
+    let name = name.to_string();
+    let Some(idempotency_key) = req
+        .idempotency_key
+        .filter(|key| !key.trim().is_empty())
+    else {
+        return bad_request("idempotency_key is required");
+    };
+    let parent_mailbox_id = req
+        .parent_mailbox_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    // 2. Disconnect gate (Q-B2-23): a disconnected
+    // source refuses new creates (reads are
+    // unaffected — the list/detail routes have no such
+    // gate).
+    if mail_source_disconnected(&state) {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": "source_disconnected"})),
+        )
+            .into_response();
+    }
+    // 3. Resolve the candidate: live enumeration by id
+    // (the challenge-create precedent — the address
+    // comes from here, never from the request); the
+    // default is `mailbox()` first address (Q-B2-15
+    // (a)), resolved once here and shared with the
+    // digest, the gate, and the source calls.
+    let (candidate_id, address) = match req.candidate_id.filter(|id| !id.is_empty()) {
+        Some(candidate_id) => {
+            let candidates = match state.mail_source.owner_candidates() {
+                Ok(candidates) => candidates,
+                Err(err) => return mail_error_response(err, "owner candidates"),
+            };
+            match candidates
+                .into_iter()
+                .find(|c| c.candidate_id == candidate_id)
+            {
+                Some(candidate) => (candidate.candidate_id, candidate.address),
+                None => {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(serde_json::json!({"error": "unknown candidate"})),
+                    )
+                        .into_response();
+                }
+            }
+        }
+        None => match crate::mail_source::default_candidate(state.mail_source.as_ref()) {
+            Ok(pair) => pair,
+            Err(crate::mail_source::MailError::NotFound(_)) => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({"error": "unknown candidate"})),
+                )
+                    .into_response();
+            }
+            Err(err) => return mail_error_response(err, "owner candidates"),
+        },
+    };
+    // 4. Resolve the parent: the `mbox-N` row gives
+    // (account_id, name). Unknown -> 404; a parent
+    // owned by a different candidate -> 400.
+    let parent_name: Option<String> = match &parent_mailbox_id {
+        None => None,
+        Some(parent_id) => {
+            let conn = sqlite.lock().expect("sqlite lock");
+            match crate::mailbox_store::get_mailbox(&conn, parent_id) {
+                Ok(Some(row)) => {
+                    if row.account_id != candidate_id {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({"error": "parent_mailbox_mismatch"})),
+                        )
+                            .into_response();
+                    }
+                    Some(row.name)
+                }
+                Ok(None) => {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(serde_json::json!({"error": "unknown parent mailbox"})),
+                    )
+                        .into_response();
+                }
+                Err(detail) => {
+                    eprintln!("warning: mailbox parent lookup failed ({detail})");
+                    return sqlite_error_response();
+                }
+            }
+        }
+    };
+    let digest = crate::operation_binding::mailbox_create_digest(
+        &candidate_id,
+        &name,
+        parent_mailbox_id.as_deref().unwrap_or(""),
+        &idempotency_key,
+    );
+    // 5. Fact-row replay BEFORE planning (the send
+    // shape): same key + same content -> 200 original
+    // row, no second create, no second Effect; same key
+    // + different content -> 409.
+    {
+        let conn = sqlite.lock().expect("sqlite lock");
+        match crate::mailbox_store::find_by_idempotency_key(&conn, &idempotency_key) {
+            Ok(Some(existing)) => {
+                if existing.account_id == candidate_id
+                    && existing.name == name
+                    && existing.parent_mailbox_id == parent_mailbox_id
+                {
+                    return mailbox_create_response(&existing, true);
+                }
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({"error": "idempotency_key_conflict"})),
+                )
+                    .into_response();
+            }
+            Ok(None) => {}
+            Err(detail) => {
+                eprintln!("warning: mailbox idempotency lookup failed ({detail})");
+                return sqlite_error_response();
+            }
+        }
+    }
+    // 6. Approval peek (read-only, nothing burned):
+    // the digest is checked BEFORE planning, so a
+    // mismatch leaves no orphaned planned row and the
+    // approval stays unconsumed for a correct retry
+    // (the send SD3 shape).
+    let approval_id = match peek_bound_approval(
+        &state,
+        "mailbox.create",
+        &req.tool_call_id,
+        &digest,
+    ) {
+        Ok(id) => id,
+        Err(response) => return *response,
+    };
+    // 7. Verified gate (Q-B2-04 (a)): the candidate
+    // must have a challenge verified within the
+    // authorization window. Read-time judged; the row
+    // stays `verified` past the window, only this
+    // helper decides. Unverified or expired -> 409,
+    // approval unconsumed.
+    {
+        let conn = sqlite.lock().expect("sqlite lock");
+        match crate::mail_owner::has_verified_challenge(&conn, &candidate_id, now_ms() as i64) {
+            Ok(true) => {}
+            Ok(false) => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({"error": "owner_not_verified"})),
+                )
+                    .into_response();
+            }
+            Err(detail) => {
+                eprintln!("warning: verified-challenge check failed ({detail})");
+                return sqlite_error_response();
+            }
+        }
+    }
+    // 8. Same-name check: enumerate that account's
+    // folder names (top-level, or the parent's
+    // children when nested). Same name -> 409, before
+    // any planning, so a duplicate leaves no orphaned
+    // row and the approval stays unconsumed.
+    {
+        match state
+            .mail_source
+            .list_mailbox_names(&address, parent_name.as_deref())
+        {
+            Ok(names) => {
+                if names.iter().any(|n| n == &name) {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({"error": "mailbox_exists"})),
+                    )
+                        .into_response();
+                }
+            }
+            Err(err) => return mail_error_response(err, "mailbox names"),
+        }
+    }
+    // 9. Reuse-or-plan (E2-A V1) — the same shape as
+    // send's step 5, over the same scope. The write
+    // Execution id is unused here: the
+    // `mailbox.created` payload carries no
+    // `execution_id` (the brief's whitelist), unlike
+    // the send payload.
+    let (_execution_id, effect) = match effect_for_approval(&state, &approval_id, Some(&digest)) {
+        Some(effect) => match effect.status.as_str() {
+            "planned" | "authorized" => {
+                let Some(execution_id) = effect.execution_id.clone() else {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({"error": "effect_idempotency_unavailable"})),
+                    )
+                        .into_response();
+                };
+                (execution_id, effect)
+            }
+            "succeeded" => {
+                // Terminal with an unconsumed approval:
+                // the fact-row replay above should have
+                // caught this; fall back to the row.
+                let conn = sqlite.lock().expect("sqlite lock");
+                match crate::mailbox_store::get_mailbox_by_effect(&conn, &effect.effect_id) {
+                    Ok(Some(row)) => return mailbox_create_response(&row, true),
+                    _ => {
+                        return (
+                            StatusCode::CONFLICT,
+                            Json(serde_json::json!({
+                                "error": "effect_idempotency_replay",
+                                "effect_id": effect.effect_id,
+                                "status": effect.status,
+                            })),
+                        )
+                            .into_response();
+                    }
+                }
+            }
+            _ => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "error": "effect_not_ready",
+                        "effect_id": effect.effect_id,
+                        "status": effect.status,
+                    })),
+                )
+                    .into_response();
+            }
+        },
+        None => {
+            let execution = create_execution_with_binding(&state, None, None, None, None, None);
+            create_write_mandate(&state, &execution.execution_id, "mailbox.create");
+            match ledger_entry(
+                &state,
+                Some(execution.execution_id.clone()),
+                "mailbox",
+                "create",
+                &idempotency_key,
+                Some(digest.clone()),
+                Some(approval_id.clone()),
+            ) {
+                LedgerEntryDecision::Entered(entry) => (entry.execution_id, entry.effect),
+                LedgerEntryDecision::Replay(other) => {
+                    let conn = sqlite.lock().expect("sqlite lock");
+                    match crate::mailbox_store::get_mailbox_by_effect(&conn, &other.effect_id) {
+                        Ok(Some(row)) => return mailbox_create_response(&row, true),
+                        _ => {
+                            return (
+                                StatusCode::CONFLICT,
+                                Json(serde_json::json!({
+                                    "error": "effect_idempotency_replay",
+                                    "effect_id": other.effect_id,
+                                    "status": other.status,
+                                })),
+                            )
+                                .into_response();
+                        }
+                    }
+                }
+                LedgerEntryDecision::Blocked(other) => {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({
+                            "error": "effect_idempotency_blocked",
+                            "effect_id": other.effect_id,
+                            "status": other.status,
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+    };
+    // 10. Consume the bound approval (binding + push to
+    // authorized), then drive the Effect to started.
+    if let Err(response) = consume_bound_approval_for_effect(
+        &state,
+        "mailbox.create",
+        &req.tool_call_id,
+        &digest,
+        Some(&effect.effect_id),
+    ) {
+        return *response;
+    }
+    if let Err(response) = start_bound_effect(&state, &effect) {
+        return *response;
+    }
+    // 11. Execute outside the SQLite lock: the
+    // AppleScript call can take up to 30 s. Same
+    // spawn_blocking shape as send's step 7.
+    let source = Arc::clone(&state.mail_source);
+    let create_address = address.clone();
+    let create_name = name.clone();
+    let create_parent = parent_name.clone();
+    let create_result = tokio::task::spawn_blocking(move || {
+        source.create_mailbox(&create_address, &create_name, create_parent.as_deref())
+    })
+    .await;
+    let outcome = match create_result {
+        Ok(result) => result,
+        Err(_) => Err(MailError::Timeout),
+    };
+    let policy_version = current_policy_version_id(&state).unwrap_or_default();
+    match outcome {
+        Ok(()) => {
+            // Record the fact row + `mailbox.created`
+            // event in one transaction FIRST, then the
+            // readback, then finish the Effect: a
+            // succeeded Effect must never exist without
+            // its fact row.
+            let mut conn = sqlite.lock().expect("sqlite lock");
+            let recorded = crate::mailbox_store::record_mailbox(
+                &mut conn,
+                &candidate_id,
+                &name,
+                parent_mailbox_id.as_deref(),
+                &idempotency_key,
+                &effect.effect_id,
+                &policy_version,
+                &state.origin_device_id,
+            );
+            match recorded {
+                Ok(row) => {
+                    drop(conn);
+                    // 12. Readback: enumerate the names
+                    // again — the created name must be
+                    // present. Absent (or the list itself
+                    // failing) -> Effect Failed + 409
+                    // `effect_no_readback`, never
+                    // fabricate a success; the row stays
+                    // as the fact of the attempt.
+                    let present = match state
+                        .mail_source
+                        .list_mailbox_names(&address, parent_name.as_deref())
+                    {
+                        Ok(names) => names.iter().any(|n| n == &name),
+                        Err(err) => {
+                            eprintln!("warning: mailbox readback list failed ({err:?})");
+                            false
+                        }
+                    };
+                    if !present {
+                        let _ = ledger_entry_finish(
+                            &state,
+                            &effect.effect_id,
+                            LedgerOutcome::Failed,
+                        );
+                        return (
+                            StatusCode::CONFLICT,
+                            Json(serde_json::json!({
+                                "error": "effect_no_readback",
+                                "effect_id": effect.effect_id,
+                            })),
+                        )
+                            .into_response();
+                    }
+                    match ledger_entry_finish(&state, &effect.effect_id, LedgerOutcome::Succeeded)
+                    {
+                        Ok(_) => mailbox_create_response(&row, false),
+                        Err(_) => {
+                            eprintln!(
+                                "warning: mailbox create effect finish failed for {}",
+                                effect.effect_id
+                            );
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(serde_json::json!({ "error": "effect_transition_failed" })),
+                            )
+                                .into_response()
+                        }
+                    }
+                }
+                Err(detail) => {
+                    // A UNIQUE-key race (a concurrent
+                    // create with the same key won the
+                    // row): the folder was created, so
+                    // the existing row is the replay,
+                    // never a second row.
+                    drop(conn);
+                    let conn = sqlite.lock().expect("sqlite lock");
+                    match crate::mailbox_store::find_by_idempotency_key(&conn, &idempotency_key) {
+                        Ok(Some(existing))
+                            if existing.account_id == candidate_id
+                                && existing.name == name
+                                && existing.parent_mailbox_id == parent_mailbox_id =>
+                        {
+                            drop(conn);
+                            let _ = ledger_entry_finish(
+                                &state,
+                                &effect.effect_id,
+                                LedgerOutcome::Succeeded,
+                            );
+                            mailbox_create_response(&existing, true)
+                        }
+                        _ => {
+                            eprintln!("warning: mailbox record failed ({detail})");
+                            let _ = ledger_entry_finish(
+                                &state,
+                                &effect.effect_id,
+                                LedgerOutcome::Failed,
+                            );
+                            (
+                                StatusCode::CONFLICT,
+                                Json(serde_json::json!({"error": "idempotency_key_conflict"})),
+                            )
+                                .into_response()
+                        }
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            // Only a killed/ambiguous script run is
+            // Unknown (P0-R): Mail.app may or may not
+            // have created the folder, so an
+            // unknown_requires_reconciliation Inbox row
+            // is opened by the transition itself. Every
+            // other gateway-side failure is Failed.
+            let (status, error, outcome) = match err {
+                MailError::Timeout => (
+                    StatusCode::BAD_GATEWAY,
+                    "mail source error",
+                    LedgerOutcome::Unknown,
+                ),
+                MailError::NotRunning => (
+                    StatusCode::BAD_GATEWAY,
+                    "Mail is not running",
+                    LedgerOutcome::Failed,
+                ),
+                MailError::Denied => (
+                    StatusCode::FORBIDDEN,
+                    "mail automation denied",
+                    LedgerOutcome::Failed,
+                ),
+                MailError::Unavailable(reason) => {
+                    let _ = ledger_entry_finish(&state, &effect.effect_id, LedgerOutcome::Failed);
+                    return (
+                        StatusCode::NOT_IMPLEMENTED,
+                        Json(serde_json::json!({ "error": reason, "effect_id": effect.effect_id })),
+                    )
+                        .into_response();
+                }
+                _ => (
+                    StatusCode::BAD_GATEWAY,
+                    "mail source error",
+                    LedgerOutcome::Failed,
+                ),
+            };
+            let _ = ledger_entry_finish(&state, &effect.effect_id, outcome);
+            (
+                status,
+                Json(serde_json::json!({ "error": error, "effect_id": effect.effect_id })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// B2-3 (Q-B2-20): list created folders, oldest
+/// first. A plain read — no disconnect gate (the
+/// B2-2 list precedent), no approval, no Effect.
+pub(crate) async fn email_mailboxes_list(State(state): State<AppState>) -> impl IntoResponse {
+    if state.sqlite_is_broken() {
+        return sqlite_error_response();
+    }
+    let Some(sqlite) = &state.sqlite else {
+        return sqlite_not_configured();
+    };
+    if state.sqlite_mode() != StateBackend::Sqlite {
+        return sqlite_not_configured();
+    }
+    let conn = sqlite.lock().expect("sqlite lock");
+    match crate::mailbox_store::list_mailboxes(&conn) {
+        Ok(rows) => {
+            Json(serde_json::to_value(rows).unwrap_or(serde_json::Value::Null)).into_response()
+        }
+        Err(detail) => {
+            eprintln!("warning: mailbox list failed ({detail})");
+            sqlite_error_response()
+        }
+    }
+}
+
+/// B2-3 (Q-B2-20): one created folder by `mbox-N`,
+/// or 404 `unknown mailbox`.
+pub(crate) async fn email_mailbox_get(
+    State(state): State<AppState>,
+    axum::extract::Path(mailbox_id): axum::extract::Path<String>,
+) -> impl IntoResponse {
+    if state.sqlite_is_broken() {
+        return sqlite_error_response();
+    }
+    let Some(sqlite) = &state.sqlite else {
+        return sqlite_not_configured();
+    };
+    if state.sqlite_mode() != StateBackend::Sqlite {
+        return sqlite_not_configured();
+    }
+    let conn = sqlite.lock().expect("sqlite lock");
+    match crate::mailbox_store::get_mailbox(&conn, &mailbox_id) {
+        Ok(Some(row)) => {
+            Json(serde_json::to_value(row).unwrap_or(serde_json::Value::Null)).into_response()
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "unknown mailbox" })),
+        )
+            .into_response(),
+        Err(detail) => {
+            eprintln!("warning: mailbox get failed ({detail})");
             sqlite_error_response()
         }
     }

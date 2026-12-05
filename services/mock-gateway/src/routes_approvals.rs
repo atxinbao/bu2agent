@@ -202,6 +202,26 @@ pub(crate) struct ApprovalRequestDto {
     /// route, but the approval DTO never carried one
     /// until now).
     idempotency_key: Option<String>,
+    /// B2-3: the mailbox-create presentation. The
+    /// server recomputes `mailbox_create_digest` from
+    /// these fields, never from a client hash — the
+    /// approval binds the exact folder create, not the
+    /// bare ability to create folders. `mailbox_name`
+    /// is the folder name (trimmed server-side; the
+    /// digest binds its hash, never the plaintext —
+    /// the `mail.send` subject precedent). `candidate_id`
+    /// (above, the B2-2 field) is optional here:
+    /// absent, the server resolves the default via
+    /// `mailbox()` first address (Q-B2-15 (a)) — the
+    /// desktop client cannot compute a candidate id
+    /// (it has no sha256 helper), so the default must
+    /// resolve server-side. `parent_mailbox_id` is the
+    /// parent `mbox-N`, or absent for a top-level
+    /// folder. `name` (above, the D1-6b-4 notes field)
+    /// is NOT reused for the folder name — the two
+    /// tools bind different things.
+    mailbox_name: Option<String>,
+    parent_mailbox_id: Option<String>,
     /// P3-C (§7): a client-presented Worker command spec.
     /// Never trusted: the handler recomputes the spec from
     /// the raw presentation below and rejects a mismatch.
@@ -783,6 +803,106 @@ pub(crate) async fn approval_request(
                 Some(crate::operation_binding::owner_challenge_verify_digest(
                     challenge_id,
                     code_hash,
+                ))
+            }
+        }
+        "mailbox.create" => {
+            // B2-3 (Q-B2-14/21/22): when the folder name
+            // + idempotency key are presented, the digest
+            // is computed here from them — the same inputs
+            // the create route recomputes, so the two
+            // digests match. The name is trimmed here and
+            // in the route, and binds as its hash inside
+            // the helper (the `mail.send` subject
+            // precedent); the name plaintext never enters
+            // the digest inputs. `candidate_id` is
+            // optional: absent, the server resolves the
+            // default via `mailbox()` first address
+            // (Q-B2-15 (a)) — the desktop client cannot
+            // compute a candidate id, so the default must
+            // resolve here, not in the client. A missing
+            // account at resolve time is a 400 (no
+            // candidate to bind); Mail not running /
+            // denied / timeout map the same way the live
+            // enumeration maps them. `parent_mailbox_id`
+            // is optional (absent = top-level); an empty
+            // string counts as absent. When name and key
+            // are entirely absent the request stays
+            // tool-only (the mail.send precedent): a
+            // tool-only record can never authorize the
+            // real create — the create route rejects a
+            // missing digest with 403
+            // `approval_binding_mismatch`. A partial
+            // presentation is a client error. No planned
+            // Effect is created here (the `worker.run`
+            // precedent): the create route plans its own
+            // Effect on its write Execution (Q-D1-6b-23)
+            // and binds this approval to it at consume
+            // time.
+            if req.mailbox_name.is_none() && req.idempotency_key.is_none() {
+                None
+            } else {
+                let (Some(name), Some(idempotency_key)) = (
+                    req.mailbox_name.as_deref(),
+                    req.idempotency_key.as_deref(),
+                ) else {
+                    return bad_request(
+                        "mailbox.create approval requires mailbox_name and idempotency_key",
+                    );
+                };
+                let name = name.trim();
+                if name.is_empty() || idempotency_key.trim().is_empty() {
+                    return bad_request(
+                        "mailbox.create approval requires non-empty mailbox_name and idempotency_key",
+                    );
+                }
+                let candidate_id = match req.candidate_id.as_deref().filter(|id| !id.is_empty()) {
+                    Some(id) => id.to_string(),
+                    None => {
+                        match crate::mail_source::default_candidate(
+                            state.mail_source.as_ref(),
+                        ) {
+                            Ok((id, _address)) => id,
+                            Err(crate::mail_source::MailError::NotFound(_)) => {
+                                return bad_request(
+                                    "mailbox.create approval requires a configured mail account",
+                                );
+                            }
+                            Err(crate::mail_source::MailError::Denied) => {
+                                return (
+                                    StatusCode::FORBIDDEN,
+                                    Json(serde_json::json!({ "error": "mail automation denied" })),
+                                )
+                                    .into_response();
+                            }
+                            Err(crate::mail_source::MailError::Unavailable(reason)) => {
+                                return (
+                                    StatusCode::NOT_IMPLEMENTED,
+                                    Json(serde_json::json!({ "error": reason })),
+                                )
+                                    .into_response();
+                            }
+                            Err(_) => {
+                                return (
+                                    StatusCode::BAD_GATEWAY,
+                                    Json(serde_json::json!({ "error": "mail source error" })),
+                                )
+                                    .into_response();
+                            }
+                        }
+                    }
+                };
+                let parent = req
+                    .parent_mailbox_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or("");
+                Some(crate::operation_binding::mailbox_create_digest(
+                    &candidate_id,
+                    name,
+                    parent,
+                    idempotency_key,
                 ))
             }
         }

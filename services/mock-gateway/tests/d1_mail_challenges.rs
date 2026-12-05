@@ -478,9 +478,9 @@ fn payload_keys(event: &sqlite_store::EventRow) -> Vec<String> {
 async fn ch1_create_end_to_end() {
     let h = Harness::serve().await;
     assert_eq!(h.schema_version(), DB_SCHEMA_VERSION);
-    // B2-2 bumps the schema to v24 (new
-    // `owner_challenges` table).
-    assert_eq!(DB_SCHEMA_VERSION, 24);
+    // B2-3 bumps the schema to v25 (new
+    // `mailboxes` table).
+    assert_eq!(DB_SCHEMA_VERSION, 25);
     assert_eq!(CHALLENGE_TTL_MS, 600_000);
     assert_eq!(CHALLENGE_MAX_ATTEMPTS, 3);
 

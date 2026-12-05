@@ -8743,6 +8743,13 @@ pub fn app(state: AppState) -> Router {
         .route("/api/voice/active-voice", post(crate::routes_voice::voice_active_voice_save))
         .route("/api/voice/onboarding/reset", post(crate::routes_voice::voice_onboarding_reset))
         .route("/api/email/mailbox", get(crate::routes_mail::email_mailbox))
+        // B2-3: mailbox create + readers (Q-B2-17/20).
+        .route("/api/email/mailbox", post(crate::routes_mail::email_mailbox_create))
+        .route("/api/email/mailboxes", get(crate::routes_mail::email_mailboxes_list))
+        .route(
+            "/api/email/mailboxes/{mailbox_id}",
+            get(crate::routes_mail::email_mailbox_get),
+        )
         // B2-1: owner-candidates list read (Q-B2-01 (a)).
         .route("/api/email/owner-candidates", get(crate::routes_mail::email_owner_candidates))
         // B2-2: owner challenges (Q-B2-04/11/14/21/22/23).

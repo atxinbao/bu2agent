@@ -55,9 +55,10 @@ use agent_desktop::stream_client::{
     SxsSelection,
 };
 use agent_desktop::email_client::{
-    EmailClient, MailDeleteResponse, MailMessageRow, MailSyncResult, MailboxInfo, MailboxSetup,
-    MessageView, OwnerCandidate, OwnerChallengeCreate, OwnerChallengeCreateInput,
-    OwnerChallengeVerify, OwnerChallengeVerifyInput, SendMailInput, SentMessageRow, ThreadView,
+    EmailClient, MailDeleteResponse, MailMessageRow, MailSyncResult, MailboxCreate,
+    MailboxCreateInput, MailboxInfo, MailboxRow, MailboxSetup, MessageView, OwnerCandidate,
+    OwnerChallengeCreate, OwnerChallengeCreateInput, OwnerChallengeVerify,
+    OwnerChallengeVerifyInput, SendMailInput, SentMessageRow, ThreadView,
 };
 use agent_desktop::imessage_client::{IMessageClient, IMessageSyncResult, IMessageThreadRow, SendIMessageInput, SentIMessageRow};
 use agent_desktop::contacts_client::{
@@ -1788,6 +1789,49 @@ pub fn mail_challenge_verify(
             &challenge_id,
             &OwnerChallengeVerifyInput { code, tool_call_id },
         )
+        .map_err(agent_err_string)
+}
+
+/// B2-3: create one mail folder. The create carries
+/// the decided digest-bound approval id and the
+/// client-supplied idempotency key; the gateway binds,
+/// consumes, and records the Effect + mailbox row +
+/// event, then readbacks by name enumeration.
+/// `candidate_id` is optional — absent, the gateway
+/// resolves the default via `mailbox()` first address
+/// (Q-B2-15 (a)).
+#[tauri::command(rename_all = "snake_case")]
+pub fn mailbox_create(
+    candidate_id: Option<String>,
+    name: String,
+    parent_mailbox_id: Option<String>,
+    idempotency_key: String,
+    tool_call_id: String,
+) -> Result<MailboxCreate, String> {
+    email_client()?
+        .create_mailbox(&MailboxCreateInput {
+            candidate_id,
+            name,
+            parent_mailbox_id,
+            idempotency_key,
+            tool_call_id,
+        })
+        .map_err(agent_err_string)
+}
+
+/// B2-3: list created folders, oldest first. A plain
+/// read — no approval, no Effect.
+#[tauri::command(rename_all = "snake_case")]
+pub fn mailbox_list() -> Result<Vec<MailboxRow>, String> {
+    email_client()?.list_mailboxes().map_err(agent_err_string)
+}
+
+/// B2-3: one created folder by `mbox-N`, or a
+/// gateway 404 `unknown mailbox`.
+#[tauri::command(rename_all = "snake_case")]
+pub fn mailbox_get(mailbox_id: String) -> Result<MailboxRow, String> {
+    email_client()?
+        .get_mailbox(&mailbox_id)
         .map_err(agent_err_string)
 }
 

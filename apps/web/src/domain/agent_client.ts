@@ -95,6 +95,10 @@ function requiresApproval(tool: string): boolean | undefined {
     case "mail.delete":
     case "mail-owner.challenge-create":
     case "mail-owner.challenge-verify":
+    // B2-3: the mailbox create tool is approval-gated
+    // like mail.send (digest-bound write, Q-B2-14/21;
+    // mirrors the gateway's Some(true)).
+    case "mailbox.create":
     case "calendar.create":
     case "notes.create":
     case "notes.append":
@@ -351,6 +355,33 @@ export class AgentClient implements AgentGateway {
       }
       body.challenge_id = args.challenge_id;
       body.code_hash = args.code_hash;
+    } else if (tool === "mailbox.create") {
+      // B2-3: a mailbox-create approval binds the
+      // candidate id (when presented), the folder name,
+      // the parent mailbox id (when nested), and the
+      // client-supplied idempotency key (Q-B2-14/21/22).
+      // The server recomputes the digest from them,
+      // never from a client hash. `candidate_id` is
+      // optional: absent, the server resolves the
+      // default via `mailbox()` first address — this
+      // client cannot compute a candidate id (no
+      // sha256 helper on this path either; the server
+      // owns the alias). `mailbox_name` and
+      // `idempotency_key` must be present (the
+      // gateway's 400s).
+      if (args?.mailbox_name === undefined || args?.idempotency_key === undefined) {
+        throw new Error(
+          "mailbox.create approval requires mailbox_name and idempotency_key",
+        );
+      }
+      if (args.candidate_id !== undefined) {
+        body.candidate_id = args.candidate_id;
+      }
+      body.mailbox_name = args.mailbox_name;
+      if (args.parent_mailbox_id !== undefined) {
+        body.parent_mailbox_id = args.parent_mailbox_id;
+      }
+      body.idempotency_key = args.idempotency_key;
     }
     const response = await this.post<ApprovalRequestResponse>("/approval/request", body);
     if (response.requires_approval !== requires) {

@@ -78,6 +78,7 @@ pub mod mail_source;
 pub mod mail_sync;
 pub mod mail_send;
 pub mod mail_owner;
+pub mod mailbox_store;
 pub mod imessage_source;
 pub mod imessage_sync;
 pub mod imessage_send;
@@ -154,7 +155,7 @@ pub fn start_stream(stream_id: &str, turn_id: &str, text: &str) -> Vec<Subscript
 pub fn tool_requires_approval(name: &str) -> Option<bool> {
     match name {
         "fs.list" | "fs.read" | "echo" | "notes.list" | "mail.list" | "email.threads" | "email.message" | "imessage.threads" | "contacts.search" | "location.current" | "code.search" | "git.read" | "worker.wait" => Some(false),
-        "fs.write" | "fs.delete" | "fs.rename" | "fs.mkdir" | "fs.export" | "notes.create" | "notes.append" | "notes.delete" | "mail.send" | "mail.delete" | "calendar.create" | "imessage.send" | "contacts.create" | "contacts.update" | "contacts.delete" | "reminders.set_completed" | "worker.run" | "mail-owner.challenge-create" | "mail-owner.challenge-verify" => Some(true),
+        "fs.write" | "fs.delete" | "fs.rename" | "fs.mkdir" | "fs.export" | "notes.create" | "notes.append" | "notes.delete" | "mail.send" | "mail.delete" | "calendar.create" | "imessage.send" | "contacts.create" | "contacts.update" | "contacts.delete" | "reminders.set_completed" | "worker.run" | "mail-owner.challenge-create" | "mail-owner.challenge-verify" | "mailbox.create" => Some(true),
         _ => None,
     }
 }

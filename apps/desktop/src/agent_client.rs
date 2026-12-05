@@ -193,6 +193,18 @@ struct ApprovalRequestDto {
     code_hash: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     idempotency_key: Option<String>,
+    /// B2-3: the mailbox-create presentation. The
+    /// server recomputes `mailbox_create_digest` from
+    /// these fields; a client hash is never trusted.
+    /// `candidate_id` (above, the B2-2 field) is
+    /// optional — absent, the server resolves the
+    /// default via `mailbox()` first address. `name`
+    /// (above, the D1-6b-4 notes field) is NOT reused
+    /// for the folder name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mailbox_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_mailbox_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -268,7 +280,7 @@ impl AgentClient {
             return Err(invalid("unknown tool").into());
         };
         self.post_approval(
-            &ApprovalRequestDto { tool: tool.to_string(), path: None, content_base64: None, append: None, to: None, subject: None, body: None, thread_id: None, calendar_id: None, title: None, start_ms: None, end_ms: None, all_day: None, location: None, notes: None, native_id: None, folder: None, name: None, note_id: None, base_body_hash: None, contact_id: None, display_name: None, organization: None, job_title: None, phones: None, emails: None, candidate_id: None, challenge_id: None, code_hash: None, idempotency_key: None },
+            &ApprovalRequestDto { tool: tool.to_string(), path: None, content_base64: None, append: None, to: None, subject: None, body: None, thread_id: None, calendar_id: None, title: None, start_ms: None, end_ms: None, all_day: None, location: None, notes: None, native_id: None, folder: None, name: None, note_id: None, base_body_hash: None, contact_id: None, display_name: None, organization: None, job_title: None, phones: None, emails: None, candidate_id: None, challenge_id: None, code_hash: None, idempotency_key: None, mailbox_name: None, parent_mailbox_id: None },
             requires,
         )
     }
@@ -323,6 +335,8 @@ impl AgentClient {
                     challenge_id: None,
                     code_hash: None,
                     idempotency_key: None,
+                    mailbox_name: None,
+                    parent_mailbox_id: None,
                 }
             }
             "fs.delete" => {
@@ -359,6 +373,8 @@ impl AgentClient {
                     challenge_id: None,
                     code_hash: None,
                     idempotency_key: None,
+                    mailbox_name: None,
+                    parent_mailbox_id: None,
                 }
             }
             // D1-6b-1: a mail send approval binds the exact
@@ -413,6 +429,8 @@ impl AgentClient {
                     challenge_id: None,
                     code_hash: None,
                     idempotency_key: None,
+                    mailbox_name: None,
+                    parent_mailbox_id: None,
                 }
             }
             // MCL-4 revisit: an iMessage send approval binds
@@ -469,6 +487,8 @@ impl AgentClient {
                     challenge_id: None,
                     code_hash: None,
                     idempotency_key: None,
+                    mailbox_name: None,
+                    parent_mailbox_id: None,
                 }
             }
             // D1-6b-2: a calendar create approval binds the
@@ -537,6 +557,8 @@ impl AgentClient {
                     challenge_id: None,
                     code_hash: None,
                     idempotency_key: None,
+                    mailbox_name: None,
+                    parent_mailbox_id: None,
                 }
             }
             // D1-6b-3: a mail delete approval binds the
@@ -580,6 +602,8 @@ impl AgentClient {
                     challenge_id: None,
                     code_hash: None,
                     idempotency_key: None,
+                    mailbox_name: None,
+                    parent_mailbox_id: None,
                 }
             }
             // D1-6b-4: a note create approval binds the
@@ -630,6 +654,8 @@ impl AgentClient {
                     challenge_id: None,
                     code_hash: None,
                     idempotency_key: None,
+                    mailbox_name: None,
+                    parent_mailbox_id: None,
                 }
             }
             // D1-6b-4: a note append approval binds the
@@ -682,6 +708,8 @@ impl AgentClient {
                     challenge_id: None,
                     code_hash: None,
                     idempotency_key: None,
+                    mailbox_name: None,
+                    parent_mailbox_id: None,
                 }
             }
             // D1-6b-4: a note delete approval binds the
@@ -724,6 +752,8 @@ impl AgentClient {
                     challenge_id: None,
                     code_hash: None,
                     idempotency_key: None,
+                    mailbox_name: None,
+                    parent_mailbox_id: None,
                 }
             }
             // MCL-5: a contacts create approval binds the
@@ -772,6 +802,8 @@ impl AgentClient {
                     challenge_id: None,
                     code_hash: None,
                     idempotency_key: None,
+                    mailbox_name: None,
+                    parent_mailbox_id: None,
                 }
             }
             // MCL-5: a contacts update approval binds the
@@ -824,6 +856,8 @@ impl AgentClient {
                     challenge_id: None,
                     code_hash: None,
                     idempotency_key: None,
+                    mailbox_name: None,
+                    parent_mailbox_id: None,
                 }
             }
             // MCL-5: a contacts delete approval binds the
@@ -868,6 +902,8 @@ impl AgentClient {
                     challenge_id: None,
                     code_hash: None,
                     idempotency_key: None,
+                    mailbox_name: None,
+                    parent_mailbox_id: None,
                 }
             }
             // B2-2: a challenge-create approval binds the
@@ -928,6 +964,8 @@ impl AgentClient {
                     challenge_id: None,
                     code_hash: None,
                     idempotency_key: Some(idempotency_key.clone()),
+                    mailbox_name: None,
+                    parent_mailbox_id: None,
                 }
             }
             // B2-2: a challenge-verify approval binds the
@@ -990,6 +1028,77 @@ impl AgentClient {
                     challenge_id: Some(challenge_id.clone()),
                     code_hash: Some(code_hash.clone()),
                     idempotency_key: None,
+                    mailbox_name: None,
+                    parent_mailbox_id: None,
+                }
+            }
+            // B2-3: a mailbox-create approval binds the
+            // candidate id (when presented), the folder
+            // name, the parent mailbox id (when nested),
+            // and the client-supplied idempotency key
+            // (Q-B2-15/21/22). The server recomputes the
+            // digest from them, never from a client hash.
+            // `candidate_id` is optional: absent, the
+            // server resolves the default via `mailbox()`
+            // first address — this client cannot compute
+            // a candidate id (no sha256 helper, the B2-2
+            // J12 constraint). `mailbox_name` and
+            // `idempotency_key` must be present and
+            // non-empty (the gateway's 400s); a missing
+            // field is a client error here, not a
+            // tool-only request — a tool-only record
+            // could never authorize the real create.
+            "mailbox.create" => {
+                let args = args.ok_or_else(|| {
+                    invalid("mailbox.create approval requires mailbox_name and idempotency_key")
+                })?;
+                let (Some(mailbox_name), Some(idempotency_key)) =
+                    (args.get("mailbox_name"), args.get("idempotency_key"))
+                else {
+                    return Err(invalid(
+                        "mailbox.create approval requires mailbox_name and idempotency_key",
+                    )
+                    .into());
+                };
+                if mailbox_name.trim().is_empty() || idempotency_key.trim().is_empty() {
+                    return Err(invalid(
+                        "mailbox.create approval requires non-empty mailbox_name and idempotency_key",
+                    )
+                    .into());
+                }
+                ApprovalRequestDto {
+                    tool: tool.to_string(),
+                    path: None,
+                    content_base64: None,
+                    append: None,
+                    to: None,
+                    subject: None,
+                    body: None,
+                    thread_id: None,
+                    calendar_id: None,
+                    title: None,
+                    start_ms: None,
+                    end_ms: None,
+                    all_day: None,
+                    location: None,
+                    notes: None,
+                    native_id: None,
+                    folder: None,
+                    name: None,
+                    note_id: None,
+                    base_body_hash: None,
+                    contact_id: None,
+                    display_name: None,
+                    organization: None,
+                    job_title: None,
+                    phones: None,
+                    emails: None,
+                    candidate_id: args.get("candidate_id").cloned(),
+                    challenge_id: None,
+                    code_hash: None,
+                    idempotency_key: Some(idempotency_key.clone()),
+                    mailbox_name: Some(mailbox_name.clone()),
+                    parent_mailbox_id: args.get("parent_mailbox_id").cloned(),
                 }
             }
             _ => {

@@ -75,7 +75,9 @@ use crate::execution_store::ExecutionFileRecord;
 // v21 新增 ORC-5 Swarm 表（Q-R5-01）。
 // v22 新增 AO-1 事件收件箱表（Q-AO-04）。
 // v23 新增 AO-2 通用定时器表（Q-AO-07）。
-pub const DB_SCHEMA_VERSION: i64 = 24;
+// v24 新增 B2-2 owner_challenges 表（Q-B2-11）。
+// v25 新增 B2-3 mailboxes 表（Q-B2-17）。
+pub const DB_SCHEMA_VERSION: i64 = 25;
 
 /// Backend mode for the migrated domains. `Jsonl` is the
 /// pre-P0-D behaviour (SQLite absent or the emergency diagnostic
@@ -897,6 +899,43 @@ CREATE TABLE IF NOT EXISTS owner_challenges (
 CREATE INDEX IF NOT EXISTS idx_owner_challenges_candidate ON owner_challenges (candidate_id, status);
 ";
 
+/// B2-3 v25 step: `mailboxes` fact table.
+/// `mailbox_id` is the local `mbox-N` id (max-suffix +
+/// 1 in the record transaction — the `sent-N`
+/// precedent in `mail_send.rs`). `account_id` stores
+/// the candidate id (Q-B2-15 — never a Mail.app
+/// account id, which the B2-0 probe proved
+/// unreadable). `name` is stored in plaintext
+/// (Q-B2-17 (a) — the folder's identity, readable by
+/// the list/detail readers). `parent_mailbox_id` is a
+/// `mbox-N` or NULL for a top-level folder.
+/// `native_id` is always NULL in B2-3 (the B2-0 probe
+/// proved it unreadable; the column is kept for a
+/// later batch). `idempotency_key` is UNIQUE — the
+/// replay backstop (same key + same content replays
+/// the original row, same key + different content is
+/// a 409). No `deleted` column in B2-3 — B2-4 adds it
+/// via PRAGMA backfill (draft §1). Typed DDL for every
+/// ms column (the E2-D batch-2 lesson: untyped
+/// backfill columns land as TEXT on old DBs).
+const SCHEMA_V25: &str = "
+CREATE TABLE IF NOT EXISTS mailboxes (
+    mailbox_id TEXT PRIMARY KEY,
+    source_id TEXT NOT NULL,
+    native_id TEXT,
+    account_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    parent_mailbox_id TEXT,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    effect_id TEXT NOT NULL,
+    policy_version TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    origin_device_id TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mailboxes_account ON mailboxes (account_id);
+CREATE INDEX IF NOT EXISTS idx_mailboxes_parent ON mailboxes (parent_mailbox_id);
+";
+
 /// MCL-4 v17 step: `sent_imessages` fact table.
 /// `sent_id` is the local `sent-imsg-N` id
 /// (max-suffix + 1 in the record transaction — the
@@ -1301,6 +1340,15 @@ pub fn apply_migrations(conn: &mut Connection) -> Result<(), String> {
         tx.execute_batch(SCHEMA_V24).map_err(err)?;
         tx.execute(
             "INSERT INTO db_meta (key, value) VALUES ('db_schema_version', '24')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [],
+        )
+        .map_err(err)?;
+    }
+    if version < 25 {
+        tx.execute_batch(SCHEMA_V25).map_err(err)?;
+        tx.execute(
+            "INSERT INTO db_meta (key, value) VALUES ('db_schema_version', '25')
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             [],
         )
@@ -2673,6 +2721,19 @@ const REDACTED_PAYLOAD_FIELDS: &[&str] = &[
     // like `sender_hash` for synced mail: the address
     // is auditable without naming it.
     "address_hash",
+    // B2-3 `mailbox.created` fields (each added with
+    // its reason, per this helper's own rule):
+    // `mailbox_id` — the folder's local id (`mbox-N`),
+    // like `message_id` for synced mail.
+    "mailbox_id",
+    // `name_hash` — sha256 of the folder name, like
+    // `subject_hash` for sent mail: the folder is
+    // auditable without naming it.
+    "name_hash",
+    // `parent_mailbox_id` — the parent folder's local
+    // id (`mbox-N`) when nested, an id only, never the
+    // parent's name.
+    "parent_mailbox_id",
 ];
 
 pub(crate) fn redact_event_payload(kind: &str, payload_json: &str) -> String {

@@ -1,7 +1,8 @@
 // Mail view: email read surface, batch 1 (Task 22,
 // option A) + D1-6a manual incremental sync + D1-6b-1
 // real send + D1-6b-3 delete + B2-2 owner challenges
-// (create/verify). Threads list -> thread
+// (create/verify) + B2-3 mailbox create (create +
+// readers). Threads list -> thread
 // messages -> message reading -> attachment download.
 // Send goes through the digest-bound approval flow
 // (approval_request -> decide -> send); delete goes
@@ -33,7 +34,10 @@ import type {
   EmailGateway,
   MailDeleteResult,
   MailSyncResult,
+  MailboxCreate,
+  MailboxCreateInput,
   MailboxInfo,
+  MailboxRow,
   MailboxSetup,
   MessageView,
   OwnerCandidate,
@@ -106,6 +110,20 @@ interface PendingChallengeVerify {
   toolCallId: string;
 }
 
+// B2-3: a mailbox-create approval awaiting the
+// user's decision in this view. The key is frozen at
+// request time: the create binds this exact key.
+// `candidateId` is absent for the default (first
+// account); `parentMailboxId` is absent for a
+// top-level folder.
+interface PendingMailboxCreate {
+  candidateId?: string;
+  name: string;
+  parentMailboxId?: string;
+  idempotencyKey: string;
+  toolCallId: string;
+}
+
 interface PendingDelete {
   messageId: string;
   nativeId: string;
@@ -147,6 +165,12 @@ export function MailView({
   const [challengeCode, setChallengeCode] = useState("");
   const [pendingVerify, setPendingVerify] = useState<PendingChallengeVerify | null>(null);
   const [challengeResult, setChallengeResult] = useState<OwnerChallengeVerify | null>(null);
+  const [mailboxes, setMailboxes] = useState<MailboxRow[] | null>(null);
+  const [mailboxCandidateId, setMailboxCandidateId] = useState("");
+  const [mailboxName, setMailboxName] = useState("");
+  const [mailboxParentId, setMailboxParentId] = useState("");
+  const [pendingMailbox, setPendingMailbox] = useState<PendingMailboxCreate | null>(null);
+  const [mailboxResult, setMailboxResult] = useState<MailboxCreate | null>(null);
 
   async function refresh() {
     setBusy(true);
@@ -155,6 +179,7 @@ export function MailView({
       setMailbox(await email.mailbox());
       setSetup(await email.mailboxSetup());
       setCandidates(await email.listOwnerCandidates());
+      setMailboxes(await email.listMailboxes());
       setThreads(await email.threads(50, null));
       setSent(await email.listSent());
       setSynced(await email.listSynced());
@@ -399,6 +424,94 @@ export function MailView({
       await agent.decideApproval(pendingVerify.toolCallId, "reject");
       setPendingVerify(null);
       setChallengeCode("");
+    } catch (err) {
+      setError(errText(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // B2-3 mailbox-create flow: request a digest-bound
+  // approval for this exact create (candidate + name +
+  // parent + idempotency key), decide in this view,
+  // then create with the decided approval id. The key
+  // is frozen at request time: the create binds this
+  // exact key. An empty candidate means the default
+  // (first account); an empty parent means top-level.
+  // The create needs a verified challenge for the
+  // candidate (10-minute window) — the gateway
+  // rejects an unverified create with 409.
+  async function requestMailboxApproval() {
+    const name = mailboxName.trim();
+    if (name === "") {
+      setError("请输入文件夹名。");
+      return;
+    }
+    const idempotencyKey = newIdempotencyKey();
+    setBusy(true);
+    setError(null);
+    try {
+      const args: Record<string, string> = {
+        mailbox_name: name,
+        idempotency_key: idempotencyKey,
+      };
+      if (mailboxCandidateId !== "") {
+        args.candidate_id = mailboxCandidateId;
+      }
+      if (mailboxParentId !== "") {
+        args.parent_mailbox_id = mailboxParentId;
+      }
+      const request = await agent.requestApproval("mailbox.create", args);
+      if (!request.tool_call_id) {
+        setError("审批请求未返回 tool_call_id。");
+        return;
+      }
+      setPendingMailbox({
+        candidateId: mailboxCandidateId === "" ? undefined : mailboxCandidateId,
+        name,
+        parentMailboxId: mailboxParentId === "" ? undefined : mailboxParentId,
+        idempotencyKey,
+        toolCallId: request.tool_call_id,
+      });
+    } catch (err) {
+      setError(errText(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function approveAndCreateMailbox() {
+    if (pendingMailbox === null) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await agent.decideApproval(pendingMailbox.toolCallId, "approve");
+      const input: MailboxCreateInput = {
+        candidateId: pendingMailbox.candidateId,
+        name: pendingMailbox.name,
+        parentMailboxId: pendingMailbox.parentMailboxId,
+        idempotencyKey: pendingMailbox.idempotencyKey,
+        toolCallId: pendingMailbox.toolCallId,
+      };
+      const created = await email.createMailbox(input);
+      setMailboxResult(created);
+      setPendingMailbox(null);
+      setMailboxName("");
+      setMailboxes(await email.listMailboxes());
+    } catch (err) {
+      setError(errText(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function rejectMailboxCreate() {
+    if (pendingMailbox === null) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await agent.decideApproval(pendingMailbox.toolCallId, "reject");
+      setPendingMailbox(null);
     } catch (err) {
       setError(errText(err));
     } finally {
@@ -767,6 +880,67 @@ export function MailView({
         <p>
           {challengeResult.candidateId} 已验证
           （{new Date(challengeResult.verifiedMs).toLocaleTimeString()}）。
+        </p>
+      )}
+      <h3>新建文件夹</h3>
+      <div className="row">
+        <select
+          value={mailboxCandidateId}
+          onChange={(e) => setMailboxCandidateId(e.target.value)}
+          disabled={busy}
+        >
+          <option value="">默认（首个账号）</option>
+          {(candidates ?? []).map((c) => (
+            <option key={c.candidateId} value={c.candidateId}>
+              {c.address}
+            </option>
+          ))}
+        </select>{" "}
+        <input
+          type="text"
+          value={mailboxName}
+          onChange={(e) => setMailboxName(e.target.value)}
+          placeholder="文件夹名"
+          disabled={busy}
+        />{" "}
+        <select
+          value={mailboxParentId}
+          onChange={(e) => setMailboxParentId(e.target.value)}
+          disabled={busy}
+        >
+          <option value="">顶层</option>
+          {(mailboxes ?? []).map((m) => (
+            <option key={m.mailboxId} value={m.mailboxId}>
+              {m.name}
+            </option>
+          ))}
+        </select>{" "}
+        <button type="button" onClick={() => void requestMailboxApproval()} disabled={busy}>
+          创建
+        </button>
+      </div>
+      {pendingMailbox !== null && (
+        <div>
+          <p>
+            确认在{pendingMailbox.candidateId ?? "默认账号"}
+            下创建文件夹“{pendingMailbox.name}”
+            {pendingMailbox.parentMailboxId ? `（父文件夹 ${pendingMailbox.parentMailboxId}）` : "（顶层）"}？
+            创建需要该账号在 10 分钟内通过验证。
+          </p>
+          <div className="row">
+            <button type="button" onClick={() => void approveAndCreateMailbox()} disabled={busy}>
+              确认创建
+            </button>{" "}
+            <button type="button" onClick={() => void rejectMailboxCreate()} disabled={busy}>
+              取消
+            </button>
+          </div>
+        </div>
+      )}
+      {mailboxResult !== null && (
+        <p>
+          已创建文件夹 {mailboxResult.mailboxId}
+          {mailboxResult.replayed ? "（已存在，未重复创建）" : ""}。
         </p>
       )}
       <div className="row">

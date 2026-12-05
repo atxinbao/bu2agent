@@ -12,6 +12,9 @@ import type {
   MailboxInfo,
   MailboxSetup,
   MessageView,
+  MailboxCreate,
+  MailboxCreateInput,
+  MailboxRow,
   OwnerCandidate,
   OwnerChallengeCreate,
   OwnerChallengeCreateInput,
@@ -74,6 +77,56 @@ function toOwnerChallengeVerify(
     candidateId: server.candidate_id,
     status: server.status,
     verifiedMs: server.verified_ms,
+  };
+}
+
+interface ServerMailboxCreate {
+  mailbox_id: string;
+  candidate_id: string;
+  name: string;
+  parent_mailbox_id: string | null;
+  created_ms: number;
+  replayed: boolean;
+}
+
+function toMailboxCreate(server: ServerMailboxCreate): MailboxCreate {
+  return {
+    mailboxId: server.mailbox_id,
+    candidateId: server.candidate_id,
+    name: server.name,
+    parentMailboxId: server.parent_mailbox_id,
+    createdMs: server.created_ms,
+    replayed: server.replayed,
+  };
+}
+
+interface ServerMailboxRow {
+  mailbox_id: string;
+  source_id: string;
+  native_id: string | null;
+  account_id: string;
+  name: string;
+  parent_mailbox_id: string | null;
+  idempotency_key: string;
+  effect_id: string;
+  policy_version: string;
+  created_ms: number;
+  origin_device_id: string;
+}
+
+function toMailboxRow(server: ServerMailboxRow): MailboxRow {
+  return {
+    mailboxId: server.mailbox_id,
+    sourceId: server.source_id,
+    nativeId: server.native_id,
+    accountId: server.account_id,
+    name: server.name,
+    parentMailboxId: server.parent_mailbox_id,
+    idempotencyKey: server.idempotency_key,
+    effectId: server.effect_id,
+    policyVersion: server.policy_version,
+    createdMs: server.created_ms,
+    originDeviceId: server.origin_device_id,
   };
 }
 
@@ -251,6 +304,29 @@ export class InvokeEmailClient implements EmailGateway {
       tool_call_id: input.toolCallId ?? null,
     });
     return toOwnerChallengeVerify(verified);
+  }
+
+  async createMailbox(input: MailboxCreateInput): Promise<MailboxCreate> {
+    const created = await invoke<ServerMailboxCreate>("mailbox_create", {
+      candidate_id: input.candidateId ?? null,
+      name: input.name,
+      parent_mailbox_id: input.parentMailboxId ?? null,
+      idempotency_key: input.idempotencyKey,
+      tool_call_id: input.toolCallId ?? null,
+    });
+    return toMailboxCreate(created);
+  }
+
+  async listMailboxes(): Promise<MailboxRow[]> {
+    const rows = await invoke<ServerMailboxRow[]>("mailbox_list");
+    return rows.map(toMailboxRow);
+  }
+
+  async getMailbox(mailboxId: string): Promise<MailboxRow> {
+    const row = await invoke<ServerMailboxRow>("mailbox_get", {
+      mailbox_id: mailboxId,
+    });
+    return toMailboxRow(row);
   }
 
   async syncMail(): Promise<MailSyncResult> {

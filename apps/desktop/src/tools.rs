@@ -110,6 +110,12 @@ impl ToolRegistry {
         // B2-2 adds no loop write tools (Q-B2-24).
         registry.tools.push(ToolSpec { name: "mail-owner.challenge-create".to_string(), requires_approval: true, capability: "mail".to_string() });
         registry.tools.push(ToolSpec { name: "mail-owner.challenge-verify".to_string(), requires_approval: true, capability: "mail".to_string() });
+        // B2-3: the mailbox create tool is
+        // approval-gated like mail.send (digest-bound
+        // write, Q-B2-14/21/22). This registry is the
+        // tool-list surface, not the loop whitelist —
+        // B2-3 adds no loop write tools (Q-B2-24).
+        registry.tools.push(ToolSpec { name: "mailbox.create".to_string(), requires_approval: true, capability: "mail".to_string() });
         registry
     }
 

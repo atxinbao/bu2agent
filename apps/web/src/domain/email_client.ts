@@ -73,6 +73,53 @@ export interface OwnerChallengeVerify {
   verifiedMs: number;
 }
 
+// B2-3: a mailbox-create request. `candidateId` is
+// optional — absent, the gateway resolves the default
+// via `mailbox()` first address (Q-B2-15 (a)).
+// `parentMailboxId` is the parent `mbox-N`, or absent
+// for a top-level folder. The idempotency key is
+// client-supplied and required; the toolCallId is the
+// decided digest-bound approval for this exact create.
+export interface MailboxCreateInput {
+  candidateId?: string;
+  name: string;
+  parentMailboxId?: string;
+  idempotencyKey: string;
+  toolCallId?: string;
+}
+
+// B2-3: the mailbox-create response (the approved
+// shape + the send precedent's `replayed` flag). The
+// name is the folder the caller just presented (the
+// 6b-1 `sent_row_response` precedent returns the full
+// row, subject included).
+export interface MailboxCreate {
+  mailboxId: string;
+  candidateId: string;
+  name: string;
+  parentMailboxId: string | null;
+  createdMs: number;
+  replayed: boolean;
+}
+
+// B2-3: one created folder row, as the list/detail
+// readers return it. `accountId` holds the candidate
+// id (Q-B2-15); `nativeId` is always null in B2-3
+// (the B2-0 probe proved it unreadable).
+export interface MailboxRow {
+  mailboxId: string;
+  sourceId: string;
+  nativeId: string | null;
+  accountId: string;
+  name: string;
+  parentMailboxId: string | null;
+  idempotencyKey: string;
+  effectId: string;
+  policyVersion: string;
+  createdMs: number;
+  originDeviceId: string;
+}
+
 export interface ThreadView {
   threadId: string;
   subject: string;
@@ -182,6 +229,9 @@ export interface EmailGateway {
     challengeId: string,
     input: OwnerChallengeVerifyInput,
   ): Promise<OwnerChallengeVerify>;
+  createMailbox(input: MailboxCreateInput): Promise<MailboxCreate>;
+  listMailboxes(): Promise<MailboxRow[]>;
+  getMailbox(mailboxId: string): Promise<MailboxRow>;
   threads(limit: number | null, offset: number | null): Promise<ThreadView[]>;
   thread(threadId: string): Promise<ThreadView>;
   message(messageId: string): Promise<MessageView>;
@@ -246,6 +296,56 @@ function toOwnerChallengeVerify(
     candidateId: server.candidate_id,
     status: server.status,
     verifiedMs: server.verified_ms,
+  };
+}
+
+interface ServerMailboxCreate {
+  mailbox_id: string;
+  candidate_id: string;
+  name: string;
+  parent_mailbox_id: string | null;
+  created_ms: number;
+  replayed: boolean;
+}
+
+function toMailboxCreate(server: ServerMailboxCreate): MailboxCreate {
+  return {
+    mailboxId: server.mailbox_id,
+    candidateId: server.candidate_id,
+    name: server.name,
+    parentMailboxId: server.parent_mailbox_id,
+    createdMs: server.created_ms,
+    replayed: server.replayed,
+  };
+}
+
+interface ServerMailboxRow {
+  mailbox_id: string;
+  source_id: string;
+  native_id: string | null;
+  account_id: string;
+  name: string;
+  parent_mailbox_id: string | null;
+  idempotency_key: string;
+  effect_id: string;
+  policy_version: string;
+  created_ms: number;
+  origin_device_id: string;
+}
+
+function toMailboxRow(server: ServerMailboxRow): MailboxRow {
+  return {
+    mailboxId: server.mailbox_id,
+    sourceId: server.source_id,
+    nativeId: server.native_id,
+    accountId: server.account_id,
+    name: server.name,
+    parentMailboxId: server.parent_mailbox_id,
+    idempotencyKey: server.idempotency_key,
+    effectId: server.effect_id,
+    policyVersion: server.policy_version,
+    createdMs: server.created_ms,
+    originDeviceId: server.origin_device_id,
   };
 }
 
@@ -470,6 +570,30 @@ export class EmailClient implements EmailGateway {
       },
     );
     return toOwnerChallengeVerify(verified);
+  }
+
+  async createMailbox(input: MailboxCreateInput): Promise<MailboxCreate> {
+    const created = await this.postJson<ServerMailboxCreate>("/api/email/mailbox", {
+      candidate_id: input.candidateId ?? null,
+      name: input.name,
+      parent_mailbox_id: input.parentMailboxId ?? null,
+      idempotency_key: input.idempotencyKey,
+      tool_call_id: input.toolCallId ?? null,
+    });
+    return toMailboxCreate(created);
+  }
+
+  async listMailboxes(): Promise<MailboxRow[]> {
+    const rows = await this.requestJson<ServerMailboxRow[]>("GET", "/api/email/mailboxes");
+    return rows.map(toMailboxRow);
+  }
+
+  async getMailbox(mailboxId: string): Promise<MailboxRow> {
+    const row = await this.requestJson<ServerMailboxRow>(
+      "GET",
+      `/api/email/mailboxes/${mailboxId}`,
+    );
+    return toMailboxRow(row);
   }
 
   async syncMail(): Promise<MailSyncResult> {

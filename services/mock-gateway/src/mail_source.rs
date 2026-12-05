@@ -121,6 +121,29 @@ pub fn candidate_id_for(address: &str) -> String {
     format!("owner-{}", &hash[..12])
 }
 
+/// B2-3: the default candidate for a mailbox create
+/// whose request omits `candidate_id` (Q-B2-15 (a)):
+/// the first account's address via `mailbox()`,
+/// aliased the same way `candidate_id_for` aliases
+/// every enumerated address. The approval-request path
+/// and the create route both call this, so the two
+/// digests can never disagree about the default; the
+/// route also needs the address for the source calls,
+/// so the pair is returned together (one live read, no
+/// second `mailbox()` call to race with). Unconfigured
+/// (no address) → `NotFound("candidate")` (the route
+/// maps it to 404 `unknown candidate`; the approval
+/// arm maps it to a 400); Mail not running / denied /
+/// timeout propagate as-is so both callers map them
+/// the same way as the live enumeration.
+pub fn default_candidate(source: &dyn MailSource) -> Result<(String, String), MailError> {
+    let info = source.mailbox()?;
+    match info.address.filter(|a| !a.is_empty()) {
+        Some(address) => Ok((candidate_id_for(&address), address)),
+        None => Err(MailError::NotFound("candidate")),
+    }
+}
+
 /// One thread: a subject-group of messages (local
 /// definition, see the module docs).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -247,6 +270,56 @@ pub trait MailSource: Send + Sync {
     fn owner_candidates(&self) -> Result<Vec<OwnerCandidate>, MailError> {
         Err(MailError::Unavailable(
             "owner candidates unavailable for this source".to_string(),
+        ))
+    }
+
+    /// B2-3: create one folder in the account that owns
+    /// `address`, top-level when `parent_name` is None,
+    /// nested under that folder otherwise. `address` and
+    /// `parent_name` are resolved by the caller (the
+    /// route maps candidate id → address and parent
+    /// mbox-N → folder name); the source only knows
+    /// names, never product ids. Success means Mail.app
+    /// accepted the create. A same-name folder already
+    /// existing is NOT an error here (the B2-0 probe:
+    /// re-create adds no second folder) — the route's
+    /// same-name check is the enforcement point, before
+    /// any approval is consumed.
+    ///
+    /// Default is Unavailable (the `delete()` /
+    /// `owner_candidates()` precedent). The three
+    /// production sources all implement this explicitly.
+    fn create_mailbox(
+        &self,
+        _address: &str,
+        _name: &str,
+        _parent_name: Option<&str>,
+    ) -> Result<(), MailError> {
+        Err(MailError::Unavailable(
+            "mailbox create unavailable for this source".to_string(),
+        ))
+    }
+
+    /// B2-3: list the folder names of the account that
+    /// owns `address` — top-level when `parent_name` is
+    /// None, the children of that folder otherwise. The
+    /// same-name check and the create readback share
+    /// this call (one enumeration, no native ids — the
+    /// B2-0 probe proved them unreadable). The list
+    /// carries every folder name including Mail.app's
+    /// own (INBOX, Drafts, …); the caller compares
+    /// against all of them.
+    ///
+    /// Default is Unavailable (the `create_mailbox`
+    /// precedent). The three production sources all
+    /// implement this explicitly.
+    fn list_mailbox_names(
+        &self,
+        _address: &str,
+        _parent_name: Option<&str>,
+    ) -> Result<Vec<String>, MailError> {
+        Err(MailError::Unavailable(
+            "mailbox list unavailable for this source".to_string(),
         ))
     }
 }
@@ -550,6 +623,38 @@ impl MailSource for MockMailSource {
             verified: false,
         }])
     }
+
+    fn create_mailbox(
+        &self,
+        _address: &str,
+        _name: &str,
+        _parent_name: Option<&str>,
+    ) -> Result<(), MailError> {
+        // B2-3: the Mock has no Mail.app to create a
+        // folder in — a create through it must say
+        // Unavailable (501), never pretend a folder
+        // exists (the route's readback would fail
+        // anyway). The trait default is the same error;
+        // this explicit impl keeps the B2-1 rule that
+        // all three production sources implement the
+        // method, so the default can never silently mask
+        // a production gap.
+        Err(MailError::Unavailable(
+            "mailbox create unavailable for this source".to_string(),
+        ))
+    }
+
+    fn list_mailbox_names(
+        &self,
+        _address: &str,
+        _parent_name: Option<&str>,
+    ) -> Result<Vec<String>, MailError> {
+        // B2-3: same as `create_mailbox` — no Mail.app,
+        // no folder list to report.
+        Err(MailError::Unavailable(
+            "mailbox list unavailable for this source".to_string(),
+        ))
+    }
 }
 
 /// Every call fails: the production source on platforms
@@ -594,6 +699,27 @@ impl MailSource for UnavailableMailSource {
     }
 
     fn owner_candidates(&self) -> Result<Vec<OwnerCandidate>, MailError> {
+        Err(MailError::Unavailable(
+            "mail source unavailable on this platform".to_string(),
+        ))
+    }
+
+    fn create_mailbox(
+        &self,
+        _address: &str,
+        _name: &str,
+        _parent_name: Option<&str>,
+    ) -> Result<(), MailError> {
+        Err(MailError::Unavailable(
+            "mail source unavailable on this platform".to_string(),
+        ))
+    }
+
+    fn list_mailbox_names(
+        &self,
+        _address: &str,
+        _parent_name: Option<&str>,
+    ) -> Result<Vec<String>, MailError> {
         Err(MailError::Unavailable(
             "mail source unavailable on this platform".to_string(),
         ))
@@ -882,6 +1008,114 @@ end timeout"#
         .to_string()
 }
 
+/// AppleScript for creating one folder (B2-3,
+/// best-effort — the top-level form is the B2-0
+/// probe's verified syntax (`make new mailbox at end
+/// of mailboxes of account "X" with properties
+/// {name:"..."}`); the NESTED form (`mailboxes of
+/// mailbox "Parent" of account`) is UNVERIFIED — the
+/// probe only ever created top-level folders, and
+/// window validation on a real Mac is the proof.
+/// The account is resolved INSIDE the script by
+/// matching `address` against the accounts' email
+/// addresses (the route knows the address, never the
+/// account name — B2-0 proved the name unreadable);
+/// no account matching is an error, never a silent
+/// fallthrough to another account. A same-name folder
+/// already existing is not an error (the B2-0 probe:
+/// re-create adds no second folder). Plain string
+/// construction (no macOS calls) so the guard test
+/// runs on every platform.
+#[cfg(any(target_os = "macos", test))]
+fn create_mailbox_script(address: &str, name: &str, parent_name: Option<&str>) -> String {
+    let target = match parent_name {
+        Some(parent) => format!(
+            "mailboxes of mailbox \"{}\" of targetAccount",
+            applescript_escape(parent)
+        ),
+        None => "mailboxes of targetAccount".to_string(),
+    };
+    format!(
+        r#"with timeout of 30 seconds
+  tell application "Mail"
+    set targetAccount to missing value
+    repeat with a in accounts
+      repeat with addr in email addresses of a
+        if addr is equal to "{address}" then
+          set targetAccount to a
+          exit repeat
+        end if
+      end repeat
+      if targetAccount is not missing value then exit repeat
+    end repeat
+    if targetAccount is missing value then error "no account for address"
+    make new mailbox at end of {target} with properties {{name:"{name}"}}
+    return "created"
+  end tell
+end timeout"#,
+        address = applescript_escape(address),
+        target = target,
+        name = applescript_escape(name),
+    )
+}
+
+/// AppleScript for listing folder names (B2-3,
+/// best-effort — the same UNVERIFIED caveat as the
+/// create script: the top-level enumeration is the
+/// `mailboxes of account` form the B2-0 probe used
+/// for reading names, the nested form is by analogy.
+/// Names are joined by character id 31 (the
+/// `owner_candidates` separator precedent — a folder
+/// name can contain spaces and quotes, never the
+/// separator). The account is resolved inside the
+/// script by address, like the create script.
+/// Plain string construction (no macOS calls) so the
+/// guard test runs on every platform.
+#[cfg(any(target_os = "macos", test))]
+fn list_mailbox_names_script(address: &str, parent_name: Option<&str>) -> String {
+    let target = match parent_name {
+        Some(parent) => format!(
+            "mailbox \"{}\" of targetAccount",
+            applescript_escape(parent)
+        ),
+        None => "targetAccount".to_string(),
+    };
+    format!(
+        r#"with timeout of 30 seconds
+  tell application "Mail"
+    set targetAccount to missing value
+    repeat with a in accounts
+      repeat with addr in email addresses of a
+        if addr is equal to "{address}" then
+          set targetAccount to a
+          exit repeat
+        end if
+      end repeat
+      if targetAccount is not missing value then exit repeat
+    end repeat
+    if targetAccount is missing value then error "no account for address"
+    set out to ""
+    repeat with nm in (name of every mailbox of {target})
+      set out to out & (nm as string) & (character id 31)
+    end repeat
+    return out
+  end tell
+end timeout"#,
+        address = applescript_escape(address),
+        target = target,
+    )
+}
+
+/// Parse the `list_mailbox_names` dump: names joined
+/// by character id 31, empty segments dropped (the
+/// trailing separator leaves one).
+pub fn parse_mailbox_names(text: &str) -> Vec<String> {
+    text.split('\u{1f}')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 #[cfg(target_os = "macos")]
 impl AppleScriptMailSource {
     pub fn new() -> Self {
@@ -1135,6 +1369,45 @@ end timeout"#;
             .collect();
         candidates.sort_by(|a, b| a.address.cmp(&b.address));
         Ok(candidates)
+    }
+
+    fn create_mailbox(
+        &self,
+        address: &str,
+        name: &str,
+        parent_name: Option<&str>,
+    ) -> Result<(), MailError> {
+        // B2-3: the mail_running() gate is REQUIRED
+        // (the `owner_candidates` precedent) — without
+        // it AppleScript would launch Mail.app as a side
+        // effect (B2-0). 30 s timeout via run_script.
+        // The script form is best-effort; the nested
+        // form is UNVERIFIED — window validation on a
+        // real Mac is the proof. The script's own output
+        // ("created") carries no id (B2-0 proved the
+        // native id unreadable); the route readbacks by
+        // name enumeration instead.
+        if !Self::mail_running() {
+            return Err(MailError::NotRunning);
+        }
+        let _ = Self::run_script(&create_mailbox_script(address, name, parent_name))?;
+        Ok(())
+    }
+
+    fn list_mailbox_names(
+        &self,
+        address: &str,
+        parent_name: Option<&str>,
+    ) -> Result<Vec<String>, MailError> {
+        // B2-3: same mail_running() gate and 30 s
+        // timeout as `create_mailbox`; same UNVERIFIED
+        // caveat on the nested form. The parse drops
+        // the trailing empty segment.
+        if !Self::mail_running() {
+            return Err(MailError::NotRunning);
+        }
+        let dump = Self::run_script(&list_mailbox_names_script(address, parent_name))?;
+        Ok(parse_mailbox_names(&dump))
     }
 
     fn setup(&self) -> Result<SetupInfo, MailError> {
@@ -1577,6 +1850,71 @@ mod tests {
             !script.to_lowercase().contains("make new"),
             "a read must never create: {script}"
         );
+    }
+
+    #[test]
+    fn mailbox_scripts_resolve_the_account_by_address() {
+        // B2-3: both scripts resolve the account inside
+        // AppleScript by matching the address (the route
+        // knows the address, never the account name);
+        // the create uses the B2-0 probe's verified
+        // top-level form, the list enumerates names with
+        // the character-id-31 separator. The nested
+        // forms are by analogy — UNVERIFIED, window
+        // validation is the proof. Guards only lock the
+        // construction; they run on every platform
+        // because the builders are plain string
+        // construction.
+        let create = create_mailbox_script("a@example.invalid", "Test \"Folder\"", None);
+        assert!(
+            create.contains("make new mailbox at end of mailboxes of targetAccount"),
+            "top-level create form missing: {create}"
+        );
+        assert!(
+            create.contains("if addr is equal to \"a@example.invalid\""),
+            "account must resolve by address: {create}"
+        );
+        assert!(
+            create.contains("Test \\\"Folder\\\""),
+            "name quote must be escaped: {create}"
+        );
+        assert!(
+            !create.contains("Test \"Folder\""),
+            "raw name must not appear: {create}"
+        );
+        let nested = create_mailbox_script("a@example.invalid", "Kid", Some("Parent"));
+        assert!(
+            nested.contains("mailboxes of mailbox \"Parent\" of targetAccount"),
+            "nested create form missing: {nested}"
+        );
+        let list = list_mailbox_names_script("a@example.invalid", None);
+        assert!(
+            list.contains("name of every mailbox of targetAccount"),
+            "top-level list form missing: {list}"
+        );
+        assert!(
+            list.contains("character id 31"),
+            "field separator missing: {list}"
+        );
+        assert!(
+            !list.to_lowercase().contains("make new"),
+            "a read must never create: {list}"
+        );
+        let nested_list = list_mailbox_names_script("a@example.invalid", Some("Parent"));
+        assert!(
+            nested_list.contains("name of every mailbox of mailbox \"Parent\" of targetAccount"),
+            "nested list form missing: {nested_list}"
+        );
+    }
+
+    #[test]
+    fn parse_mailbox_names_splits_on_separator() {
+        assert_eq!(
+            parse_mailbox_names("INBOX\u{1f}Drafts\u{1f}Test Folder\u{1f}"),
+            vec!["INBOX", "Drafts", "Test Folder"]
+        );
+        assert_eq!(parse_mailbox_names(""), Vec::<String>::new());
+        assert_eq!(parse_mailbox_names("Only\u{1f}"), vec!["Only"]);
     }
 
     #[test]

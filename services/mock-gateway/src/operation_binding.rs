@@ -430,6 +430,42 @@ pub fn owner_challenge_verify_digest(challenge_id: &str, code_hash: &str) -> Str
     operation_digest("mail-owner.challenge-verify", None, &params)
 }
 
+/// Digest for creating a mail folder (B2-3,
+/// Q-B2-14/21/22). LOCAL DEFINITION: the digest commits
+/// to the candidate id, the folder-name hash, the
+/// parent mailbox id ("" for a top-level folder), and
+/// the client-supplied idempotency key. The signature
+/// is the brief's shape — `name` arrives as plaintext
+/// and is hashed INSIDE this helper (the
+/// `mail_send_digest` precedent: it takes the plaintext
+/// subject and binds `subject_hash`), so the folder
+/// name never lands in the approval record or the
+/// Effect row — only its sha256. Both the
+/// approval-request path and the create route call this
+/// same function over the same normalized inputs
+/// (trimmed name, parent id or ""), so the two digests
+/// can never drift apart.
+pub fn mailbox_create_digest(
+    candidate_id: &str,
+    name: &str,
+    parent_mailbox_id_or_empty: &str,
+    idempotency_key: &str,
+) -> String {
+    let params = BTreeMap::from([
+        ("candidate_id".to_string(), candidate_id.to_string()),
+        ("idempotency_key".to_string(), idempotency_key.to_string()),
+        (
+            "name_hash".to_string(),
+            sha256_hex(name.as_bytes()),
+        ),
+        (
+            "parent_mailbox_id".to_string(),
+            parent_mailbox_id_or_empty.to_string(),
+        ),
+    ]);
+    operation_digest("mailbox.create", None, &params)
+}
+
 /// Digest for a real calendar create (D1-6b-2,
 /// Q-D1-6b-22). LOCAL DEFINITION: the digest commits
 /// to the calendar id, the title hash, the exact
@@ -880,6 +916,53 @@ mod tests {
             mail_delete_digest("4242"),
             mail_send_digest(&["a@example.invalid".to_string()], "Hello", &sha256_hex(b"x")),
             "delete and send digests differ"
+        );
+    }
+
+    #[test]
+    fn mailbox_create_digest_matches_independent_vector() {
+        // B2-3: the expected digest was computed with
+        // Python BEFORE this test was written (canonical
+        // tuple JSON ["mailbox.create",{params}] +
+        // sha256, the operation_digest shape) — never
+        // copied from the code's own output. The name
+        // binds as its hash, so two names with the same
+        // length still digest differently, and the
+        // parent id participates (a nested create can
+        // never replay as a top-level one).
+        assert_eq!(
+            mailbox_create_digest("owner-75a6e12b16af", "TestFolder", "", "mb-key-1"),
+            "61d2cfc0d10f7bf8543ab07a538f86bb539a48552078da8a0943130c76026c15",
+        );
+        let base = mailbox_create_digest("owner-75a6e12b16af", "TestFolder", "", "mb-key-1");
+        assert_eq!(
+            mailbox_create_digest("owner-75a6e12b16af", "TestFolder", "", "mb-key-1"),
+            base,
+        );
+        assert_ne!(
+            mailbox_create_digest("owner-75a6e12b16af", "TestFolder", "", "mb-key-2"),
+            base,
+            "key changes the digest"
+        );
+        assert_ne!(
+            mailbox_create_digest("owner-75a6e12b16af", "TestFoldes", "", "mb-key-1"),
+            base,
+            "name changes the digest (same length, different hash)"
+        );
+        assert_ne!(
+            mailbox_create_digest("owner-75a6e12b16af", "TestFolder", "mbox-1", "mb-key-1"),
+            base,
+            "parent changes the digest"
+        );
+        assert_ne!(
+            mailbox_create_digest("owner-ac827694ad50", "TestFolder", "", "mb-key-1"),
+            base,
+            "candidate changes the digest"
+        );
+        assert_ne!(
+            mailbox_create_digest("owner-75a6e12b16af", "TestFolder", "", "mb-key-1"),
+            owner_challenge_create_digest("owner-75a6e12b16af", "mb-key-1"),
+            "mailbox.create and challenge-create digests differ"
         );
     }
 
