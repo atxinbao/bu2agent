@@ -975,16 +975,20 @@ end timeout"#,
     )
 }
 
-/// AppleScript for the owner-candidates list (B2-1,
-/// best-effort — the exact enumeration form is
-/// UNVERIFIED: window validation on a real Mac is the
-/// proof, same as the batch-1 read scripts). One line
-/// per address: address, then the account's user name,
-/// separated by character id 31 (the `mailbox()` /
-/// `parse_dump` separator precedent); names go through
-/// `cleanText` so no tab, return, or linefeed can break
-/// a line. Plain string construction (no macOS calls)
-/// so the guard test runs on every platform.
+/// AppleScript for the owner-candidates list (B2-1).
+/// One line per address: address, then the account's
+/// user name, separated by character id 31 (the
+/// `mailbox()` / `parse_dump` separator precedent);
+/// names go through `cleanText` so no tab, return, or
+/// linefeed can break a line. W1 -1700 (2026-12-09,
+/// window round): the `email address` OBJECT does not
+/// coerce to Unicode text on a real Mac — the address
+/// is read through its `address` property, never by
+/// concatenating or comparing the object itself (the
+/// thread scripts in this file already do it this
+/// way: `address of r`). Plain string construction
+/// (no macOS calls) so the guard test runs on every
+/// platform.
 #[cfg(any(target_os = "macos", test))]
 fn owner_candidates_script() -> String {
     r#"on cleanText(t)
@@ -999,7 +1003,7 @@ with timeout of 30 seconds
     repeat with a in accounts
       set nm to my cleanText(user name of a)
       repeat with addr in email addresses of a
-        set out to out & addr & (character id 31) & nm & return
+        set out to out & (address of addr) & (character id 31) & nm & return
       end repeat
     end repeat
     return out
@@ -1041,7 +1045,7 @@ fn create_mailbox_script(address: &str, name: &str, parent_name: Option<&str>) -
     set targetAccount to missing value
     repeat with a in accounts
       repeat with addr in email addresses of a
-        if addr is equal to "{address}" then
+        if (address of addr) is equal to "{address}" then
           set targetAccount to a
           exit repeat
         end if
@@ -1086,7 +1090,7 @@ fn list_mailbox_names_script(address: &str, parent_name: Option<&str>) -> String
     set targetAccount to missing value
     repeat with a in accounts
       repeat with addr in email addresses of a
-        if addr is equal to "{address}" then
+        if (address of addr) is equal to "{address}" then
           set targetAccount to a
           exit repeat
         end if
@@ -1300,20 +1304,36 @@ impl Default for AppleScriptMailSource {
     }
 }
 
+/// AppleScript for `mailbox()`: the first account's
+/// user name + first address, separated by character
+/// id 31. W1 -1700 (2026-12-09): the `email address`
+/// object does not coerce to Unicode text on a real
+/// Mac — `(first item of addrs as string)` failed the
+/// same way the candidates enumeration did, so the
+/// address is read through its `address` property.
+/// Extracted into a builder (like the other mail
+/// scripts) so the guard test can lock the form on
+/// every platform.
+#[cfg(any(target_os = "macos", test))]
+fn mailbox_script() -> String {
+    r#"with timeout of 30 seconds
+  tell application "Mail"
+    set addrs to email addresses of first account
+    set nm to user name of first account
+    return (nm & (character id 31) & (address of first item of addrs))
+  end tell
+end timeout"#
+        .to_string()
+}
+
 #[cfg(target_os = "macos")]
 impl MailSource for AppleScriptMailSource {
     fn mailbox(&self) -> Result<MailboxInfo, MailError> {
         if !Self::mail_running() {
             return Err(MailError::NotRunning);
         }
-        let script = r#"with timeout of 30 seconds
-  tell application "Mail"
-    set addrs to email addresses of first account
-    set nm to user name of first account
-    return (nm & (character id 31) & (first item of addrs as string))
-  end tell
-end timeout"#;
-        match Self::run_script(script) {
+        let script = mailbox_script();
+        match Self::run_script(&script) {
             Ok(out) => {
                 let mut parts = out.trim().split('\u{1f}');
                 let name = parts.next().unwrap_or("").to_string();
@@ -1813,14 +1833,19 @@ mod tests {
 
     #[test]
     fn owner_candidates_script_enumerates_accounts() {
-        // B2-1: the enumeration form is best-effort (the
-        // exact AppleScript is UNVERIFIED — window
-        // validation on a real Mac is the proof). This
-        // guard only locks the construction: iterate
-        // accounts, read each account's user name +
-        // email addresses, one line per address with the
-        // character-id-31 separator, 30 s timeout, and
-        // no write verb anywhere.
+        // B2-1: the enumeration form is best-effort.
+        // W1 -1700 (2026-12-09, window round): the
+        // first account's first `email address` object
+        // does not coerce to Unicode text on a real
+        // Mac, so the address is read through its
+        // `address` property — never by concatenating
+        // or comparing the object itself. The fixed
+        // form still needs window proof on a real Mac.
+        // This guard only locks the construction:
+        // iterate accounts, read each account's user
+        // name + email addresses, one line per address
+        // with the character-id-31 separator, 30 s
+        // timeout, and no write verb anywhere.
         let script = owner_candidates_script();
         assert!(
             script.contains("repeat with a in accounts"),
@@ -1833,6 +1858,14 @@ mod tests {
         assert!(
             script.contains("user name of a"),
             "must read each account's user name: {script}"
+        );
+        assert!(
+            script.contains("(address of addr)"),
+            "must read the address property, never coerce the object: {script}"
+        );
+        assert!(
+            !script.contains("& addr &"),
+            "must never concatenate the address object itself: {script}"
         );
         assert!(
             script.contains("character id 31"),
@@ -1871,8 +1904,12 @@ mod tests {
             "top-level create form missing: {create}"
         );
         assert!(
-            create.contains("if addr is equal to \"a@example.invalid\""),
-            "account must resolve by address: {create}"
+            create.contains("if (address of addr) is equal to \"a@example.invalid\""),
+            "account must resolve by address property, never by comparing the object: {create}"
+        );
+        assert!(
+            !create.contains("if addr is equal to"),
+            "must never compare the address object itself: {create}"
         );
         assert!(
             create.contains("Test \\\"Folder\\\""),
@@ -1893,6 +1930,14 @@ mod tests {
             "top-level list form missing: {list}"
         );
         assert!(
+            list.contains("if (address of addr) is equal to \"a@example.invalid\""),
+            "account must resolve by address property, never by comparing the object: {list}"
+        );
+        assert!(
+            !list.contains("if addr is equal to"),
+            "must never compare the address object itself: {list}"
+        );
+        assert!(
             list.contains("character id 31"),
             "field separator missing: {list}"
         );
@@ -1904,6 +1949,29 @@ mod tests {
         assert!(
             nested_list.contains("name of every mailbox of mailbox \"Parent\" of targetAccount"),
             "nested list form missing: {nested_list}"
+        );
+    }
+
+    #[test]
+    fn mailbox_script_reads_address_property() {
+        // W1 -1700 (2026-12-09): `(first item of
+        // addrs as string)` coerces the `email
+        // address` object, which fails on a real Mac
+        // exactly like the candidates enumeration did.
+        // The first address is read through its
+        // `address` property instead.
+        let script = mailbox_script();
+        assert!(
+            script.contains("(address of first item of addrs)"),
+            "must read the address property: {script}"
+        );
+        assert!(
+            !script.contains("as string"),
+            "must never coerce the address object: {script}"
+        );
+        assert!(
+            script.contains("character id 31"),
+            "field separator missing: {script}"
         );
     }
 
