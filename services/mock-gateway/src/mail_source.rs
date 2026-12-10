@@ -980,15 +980,20 @@ end timeout"#,
 /// user name, separated by character id 31 (the
 /// `mailbox()` / `parse_dump` separator precedent);
 /// names go through `cleanText` so no tab, return, or
-/// linefeed can break a line. W1 -1700 (2026-12-09,
-/// window round): the `email address` OBJECT does not
-/// coerce to Unicode text on a real Mac — the address
-/// is read through its `address` property, never by
-/// concatenating or comparing the object itself (the
-/// thread scripts in this file already do it this
-/// way: `address of r`). Plain string construction
-/// (no macOS calls) so the guard test runs on every
-/// platform.
+/// linefeed can break a line. W1 -1700 v2 (2026-12-10,
+/// probe v2 P1–P3): fetching one `email address` ITEM
+/// at a time (`item j of email addresses`, `repeat
+/// with addr in ...`, `address of addr`) fails with
+/// -1700 on the real Mac — but the WHOLE list coerces
+/// to text fine. So the script coerces the whole list
+/// to one string and splits it on spaces (addresses
+/// never contain a space). The space join depends on
+/// the text item delimiters, so the script sets them
+/// to " " explicitly right before the coercion — the
+/// probe's space join was only a side effect of
+/// `cleanText` leaving them at " ". Plain string
+/// construction (no macOS calls) so the guard test
+/// runs on every platform.
 #[cfg(any(target_os = "macos", test))]
 fn owner_candidates_script() -> String {
     r#"on cleanText(t)
@@ -1002,8 +1007,12 @@ with timeout of 30 seconds
     set out to ""
     repeat with a in accounts
       set nm to my cleanText(user name of a)
-      repeat with addr in email addresses of a
-        set out to out & (address of addr) & (character id 31) & nm & return
+      set AppleScript's text item delimiters to " "
+      set addrsText to (email addresses of a) as string
+      repeat with ad in text items of addrsText
+        if ad is not "" then
+          set out to out & ad & (character id 31) & nm & return
+        end if
       end repeat
     end repeat
     return out
@@ -1044,8 +1053,10 @@ fn create_mailbox_script(address: &str, name: &str, parent_name: Option<&str>) -
   tell application "Mail"
     set targetAccount to missing value
     repeat with a in accounts
-      repeat with addr in email addresses of a
-        if (address of addr) is equal to "{address}" then
+      set AppleScript's text item delimiters to " "
+      set addrsText to (email addresses of a) as string
+      repeat with ad in text items of addrsText
+        if ad is equal to "{address}" then
           set targetAccount to a
           exit repeat
         end if
@@ -1089,8 +1100,10 @@ fn list_mailbox_names_script(address: &str, parent_name: Option<&str>) -> String
   tell application "Mail"
     set targetAccount to missing value
     repeat with a in accounts
-      repeat with addr in email addresses of a
-        if (address of addr) is equal to "{address}" then
+      set AppleScript's text item delimiters to " "
+      set addrsText to (email addresses of a) as string
+      repeat with ad in text items of addrsText
+        if ad is equal to "{address}" then
           set targetAccount to a
           exit repeat
         end if
@@ -1306,21 +1319,27 @@ impl Default for AppleScriptMailSource {
 
 /// AppleScript for `mailbox()`: the first account's
 /// user name + first address, separated by character
-/// id 31. W1 -1700 (2026-12-09): the `email address`
-/// object does not coerce to Unicode text on a real
-/// Mac — `(first item of addrs as string)` failed the
-/// same way the candidates enumeration did, so the
-/// address is read through its `address` property.
-/// Extracted into a builder (like the other mail
-/// scripts) so the guard test can lock the form on
-/// every platform.
+/// id 31. W1 -1700 v2 (2026-12-10, probe v2 P1–P3):
+/// fetching one `email address` ITEM at a time fails
+/// with -1700 on the real Mac, but the WHOLE list
+/// coerces to text fine — so the first address is the
+/// first space-separated item of the coerced list
+/// string, never `(address of first item of addrs)`.
+/// The delimiters are set to " " explicitly right
+/// before the coercion (the space join depends on
+/// them). An account with no addresses yields "" as
+/// the first item, which `mailbox()` already reads as
+/// unconfigured. Extracted into a builder (like the
+/// other mail scripts) so the guard test can lock the
+/// form on every platform.
 #[cfg(any(target_os = "macos", test))]
 fn mailbox_script() -> String {
     r#"with timeout of 30 seconds
   tell application "Mail"
-    set addrs to email addresses of first account
+    set AppleScript's text item delimiters to " "
+    set addrsText to (email addresses of first account) as string
     set nm to user name of first account
-    return (nm & (character id 31) & (address of first item of addrs))
+    return (nm & (character id 31) & (first text item of addrsText))
   end tell
 end timeout"#
         .to_string()
@@ -1834,14 +1853,17 @@ mod tests {
     #[test]
     fn owner_candidates_script_enumerates_accounts() {
         // B2-1: the enumeration form is best-effort.
-        // W1 -1700 (2026-12-09, window round): the
-        // first account's first `email address` object
-        // does not coerce to Unicode text on a real
-        // Mac, so the address is read through its
-        // `address` property — never by concatenating
-        // or comparing the object itself. The fixed
-        // form still needs window proof on a real Mac.
-        // This guard only locks the construction:
+        // W1 -1700 v2 (2026-12-10, probe v2 P1–P3):
+        // fetching one `email address` ITEM at a time
+        // (`item j of ...`, `repeat with addr in ...`,
+        // `address of addr`) fails with -1700 on a real
+        // Mac, but the WHOLE list coerces to text fine
+        // — so the script coerces the whole list and
+        // splits it on spaces (addresses never contain
+        // a space), with the delimiters set to " "
+        // explicitly right before the coercion. The
+        // fixed form still needs window proof on a real
+        // Mac. This guard only locks the construction:
         // iterate accounts, read each account's user
         // name + email addresses, one line per address
         // with the character-id-31 separator, 30 s
@@ -1860,12 +1882,24 @@ mod tests {
             "must read each account's user name: {script}"
         );
         assert!(
-            script.contains("(address of addr)"),
-            "must read the address property, never coerce the object: {script}"
+            script.contains("(email addresses of a) as string"),
+            "must coerce the whole list, never fetch items one by one: {script}"
         );
         assert!(
-            !script.contains("& addr &"),
-            "must never concatenate the address object itself: {script}"
+            script.contains("text items of addrsText"),
+            "must split the coerced list on spaces: {script}"
+        );
+        assert!(
+            script.contains("set AppleScript's text item delimiters to \" \""),
+            "must set the space delimiter explicitly before the coercion: {script}"
+        );
+        assert!(
+            !script.contains("repeat with addr in email addresses"),
+            "must never iterate address items: {script}"
+        );
+        assert!(
+            !script.contains("(address of addr)"),
+            "must never read the address property per item: {script}"
         );
         assert!(
             script.contains("character id 31"),
@@ -1904,12 +1938,20 @@ mod tests {
             "top-level create form missing: {create}"
         );
         assert!(
-            create.contains("if (address of addr) is equal to \"a@example.invalid\""),
-            "account must resolve by address property, never by comparing the object: {create}"
+            create.contains("(email addresses of a) as string"),
+            "must coerce the whole list, never fetch items one by one: {create}"
         );
         assert!(
-            !create.contains("if addr is equal to"),
-            "must never compare the address object itself: {create}"
+            create.contains("if ad is equal to \"a@example.invalid\""),
+            "account must resolve by comparing split list text: {create}"
+        );
+        assert!(
+            !create.contains("(address of addr)"),
+            "must never read the address property per item: {create}"
+        );
+        assert!(
+            !create.contains("repeat with addr in email addresses"),
+            "must never iterate address items: {create}"
         );
         assert!(
             create.contains("Test \\\"Folder\\\""),
@@ -1930,12 +1972,20 @@ mod tests {
             "top-level list form missing: {list}"
         );
         assert!(
-            list.contains("if (address of addr) is equal to \"a@example.invalid\""),
-            "account must resolve by address property, never by comparing the object: {list}"
+            list.contains("(email addresses of a) as string"),
+            "must coerce the whole list, never fetch items one by one: {list}"
         );
         assert!(
-            !list.contains("if addr is equal to"),
-            "must never compare the address object itself: {list}"
+            list.contains("if ad is equal to \"a@example.invalid\""),
+            "account must resolve by comparing split list text: {list}"
+        );
+        assert!(
+            !list.contains("(address of addr)"),
+            "must never read the address property per item: {list}"
+        );
+        assert!(
+            !list.contains("repeat with addr in email addresses"),
+            "must never iterate address items: {list}"
         );
         assert!(
             list.contains("character id 31"),
@@ -1953,21 +2003,34 @@ mod tests {
     }
 
     #[test]
-    fn mailbox_script_reads_address_property() {
-        // W1 -1700 (2026-12-09): `(first item of
-        // addrs as string)` coerces the `email
-        // address` object, which fails on a real Mac
-        // exactly like the candidates enumeration did.
-        // The first address is read through its
-        // `address` property instead.
+    fn mailbox_script_reads_first_address_from_list_text() {
+        // W1 -1700 v2 (2026-12-10, probe v2 P1–P3):
+        // fetching one `email address` ITEM at a time
+        // fails with -1700 on a real Mac, but the WHOLE
+        // list coerces to text fine — so the first
+        // address is the first space-separated item of
+        // the coerced list string, never
+        // `(address of first item of addrs)`.
         let script = mailbox_script();
         assert!(
-            script.contains("(address of first item of addrs)"),
-            "must read the address property: {script}"
+            script.contains("(email addresses of first account) as string"),
+            "must coerce the whole list: {script}"
         );
         assert!(
-            !script.contains("as string"),
-            "must never coerce the address object: {script}"
+            script.contains("first text item of addrsText"),
+            "must take the first address from the split list text: {script}"
+        );
+        assert!(
+            script.contains("set AppleScript's text item delimiters to \" \""),
+            "must set the space delimiter explicitly before the coercion: {script}"
+        );
+        assert!(
+            !script.contains("first item of addrs"),
+            "must never fetch an address item: {script}"
+        );
+        assert!(
+            !script.contains("address of"),
+            "must never read the address property per item: {script}"
         );
         assert!(
             script.contains("character id 31"),
