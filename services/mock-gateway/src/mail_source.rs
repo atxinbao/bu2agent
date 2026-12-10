@@ -1056,7 +1056,7 @@ fn create_mailbox_script(address: &str, name: &str, parent_name: Option<&str>) -
       set AppleScript's text item delimiters to " "
       set addrsText to (email addresses of a) as string
       repeat with ad in text items of addrsText
-        if ad is equal to "{address}" then
+        if (contents of ad) is equal to "{address}" then
           set targetAccount to a
           exit repeat
         end if
@@ -1103,7 +1103,7 @@ fn list_mailbox_names_script(address: &str, parent_name: Option<&str>) -> String
       set AppleScript's text item delimiters to " "
       set addrsText to (email addresses of a) as string
       repeat with ad in text items of addrsText
-        if ad is equal to "{address}" then
+        if (contents of ad) is equal to "{address}" then
           set targetAccount to a
           exit repeat
         end if
@@ -1926,7 +1926,12 @@ mod tests {
         // knows the address, never the account name);
         // the create uses the B2-0 probe's verified
         // top-level form, the list enumerates names with
-        // the character-id-31 separator. The nested
+        // the character-id-31 separator. W4-4 502
+        // (2026-12-10, probe 2): a bare loop-variable
+        // comparison `ad is equal to "..."` NEVER
+        // matches — `repeat with ad in ...` binds a
+        // reference, and only `(contents of ad)` compares
+        // by value (P3 false, P4 true). The nested
         // forms are by analogy — UNVERIFIED, window
         // validation is the proof. Guards only lock the
         // construction; they run on every platform
@@ -1942,8 +1947,8 @@ mod tests {
             "must coerce the whole list, never fetch items one by one: {create}"
         );
         assert!(
-            create.contains("if ad is equal to \"a@example.invalid\""),
-            "account must resolve by comparing split list text: {create}"
+            create.contains("if (contents of ad) is equal to \"a@example.invalid\""),
+            "account must resolve by comparing the dereferenced split list text: {create}"
         );
         assert!(
             !create.contains("(address of addr)"),
@@ -1952,6 +1957,10 @@ mod tests {
         assert!(
             !create.contains("repeat with addr in email addresses"),
             "must never iterate address items: {create}"
+        );
+        assert!(
+            !create.contains("if ad is equal to"),
+            "a bare loop-variable comparison never matches (probe 2: P3 false, P4 true): {create}"
         );
         assert!(
             create.contains("Test \\\"Folder\\\""),
@@ -1976,8 +1985,8 @@ mod tests {
             "must coerce the whole list, never fetch items one by one: {list}"
         );
         assert!(
-            list.contains("if ad is equal to \"a@example.invalid\""),
-            "account must resolve by comparing split list text: {list}"
+            list.contains("if (contents of ad) is equal to \"a@example.invalid\""),
+            "account must resolve by comparing the dereferenced split list text: {list}"
         );
         assert!(
             !list.contains("(address of addr)"),
@@ -1986,6 +1995,10 @@ mod tests {
         assert!(
             !list.contains("repeat with addr in email addresses"),
             "must never iterate address items: {list}"
+        );
+        assert!(
+            !list.contains("if ad is equal to"),
+            "a bare loop-variable comparison never matches (probe 2: P3 false, P4 true): {list}"
         );
         assert!(
             list.contains("character id 31"),
