@@ -122,6 +122,54 @@ dependencies = [
 ]
 
 [[package]]
+name = "bu2-agent-runtime"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "bu2-connectors"
+version = "0.1.0"
+dependencies = [
+ "agent-desktop",
+ "bu2-agent-runtime",
+ "bu2-storage-graph",
+ "eventkit",
+ "rusqlite",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "bu2-contract"
+version = "0.1.0"
+
+[[package]]
+name = "bu2-model-router"
+version = "0.1.0"
+dependencies = [
+ "agent-desktop",
+ "bu2-storage-graph",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "bu2-storage-graph"
+version = "0.1.0"
+dependencies = [
+ "bu2-agent-runtime",
+ "rusqlite",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -876,6 +924,11 @@ dependencies = [
  "agent-desktop",
  "axum",
  "base64 0.22.1",
+ "bu2-agent-runtime",
+ "bu2-connectors",
+ "bu2-contract",
+ "bu2-model-router",
+ "bu2-storage-graph",
  "dunce",
  "eventkit",
  "image",

@@ -9,6 +9,12 @@ name = "mock_gateway"
 path = "src/lib.rs"
 
 [dependencies]
+# R0 crate split: the five new crates, all path deps.
+bu2-agent-runtime = { path = "../../crates/bu2-agent-runtime" }
+bu2-connectors = { path = "../../crates/bu2-connectors" }
+bu2-contract = { path = "../../crates/bu2-contract" }
+bu2-model-router = { path = "../../crates/bu2-model-router" }
+bu2-storage-graph = { path = "../../crates/bu2-storage-graph" }
 agent-desktop = { path = "../../apps/desktop" }
 axum = "0.8"
 base64 = "0.22"

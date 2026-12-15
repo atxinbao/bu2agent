@@ -1,0 +1,17 @@
+[package]
+name = "bu2-model-router"
+version = "0.1.0"
+edition = "2021"
+description = "Model drivers and streaming plumbing for bu2agent (R0)."
+
+[lib]
+name = "bu2_model_router"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+reqwest = { workspace = true }
+tokio = { workspace = true }
+agent-desktop = { path = "../../apps/desktop" }
+bu2-storage-graph = { path = "../bu2-storage-graph" }

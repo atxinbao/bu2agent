@@ -2,5 +2,26 @@
 # Workspace root for the hybrid test loop: Mac is the canonical project
 # home, the VM runs the same workspace from a temporary mirror to
 # pre-screen pure-logic tests before the Mac final verification.
-members = ["apps/desktop", "services/mock-gateway"]
+members = [
+    "apps/desktop",
+    "services/mock-gateway",
+    "crates/bu2-contract",
+    "crates/bu2-storage-graph",
+    "crates/bu2-model-router",
+    "crates/bu2-agent-runtime",
+    "crates/bu2-connectors",
+]
 resolver = "2"
+
+[workspace.dependencies]
+# Shared dependency versions, written once here (R0).
+# Versions are the as-is versions from services/mock-gateway.
+# rustls is the red line: no native-tls / openssl anywhere;
+# reqwest already uses rustls-tls (as-is), new crates follow it.
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+axum = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+sha2 = "0.10"

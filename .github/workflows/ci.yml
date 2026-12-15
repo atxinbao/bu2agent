@@ -49,6 +49,47 @@ jobs:
         run: cargo test --workspace
       - name: Clippy (warnings deny)
         run: cargo clippy --workspace --all-targets -- -D warnings
+  # R0 platform isolation gates (Q-R-02): check-only, no link, no
+  # packaging, no tests. Mobile is not started before R0–R5 close;
+  # these gates only keep the code compiling for the mobile targets.
+  # iOS runs on macOS because ring's build script needs xcrun
+  # (Xcode ships on macos-latest runners; the Linux VM has none,
+  # so the iOS gate is verified on CI, not locally).
+  ios-check:
+    name: cargo check iOS target (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Add iOS target
+        run: rustup target add aarch64-apple-ios
+      - name: Check workspace for iOS
+        run: cargo check --workspace --target aarch64-apple-ios
+      # rustls-only red line (R0): no native-tls / openssl anywhere.
+      - name: Reject native-tls / openssl
+        run: |
+          if grep -rE "native-tls|openssl" Cargo.toml Cargo.lock crates/*/Cargo.toml services/mock-gateway/Cargo.toml; then
+            echo "native-tls/openssl found; the workspace is rustls-only" >&2
+            exit 1
+          fi
+  # Android runs on Ubuntu. ring's build script needs a target C
+  # compiler; the stock runner has none, so install the aarch64
+  # cross gcc and point cc-rs at it (check-only: nothing links).
+  android-check:
+    name: cargo check Android target (Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Add Android target
+        run: rustup target add aarch64-linux-android
+      - name: Install Android target C compiler
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+      - name: Check workspace for Android
+        env:
+          CC_aarch64_linux_android: aarch64-linux-gnu-gcc
+          AR_aarch64_linux_android: aarch64-linux-gnu-ar
+        run: cargo check --workspace --target aarch64-linux-android
   typescript:
     name: frontend build (tsc strict + vite)
     runs-on: ubuntu-latest

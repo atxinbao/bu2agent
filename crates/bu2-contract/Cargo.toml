@@ -1,0 +1,9 @@
+[package]
+name = "bu2-contract"
+version = "0.1.0"
+edition = "2021"
+description = "Shared cross-crate contracts for bu2agent (R0 skeleton)."
+
+[lib]
+name = "bu2_contract"
+path = "src/lib.rs"

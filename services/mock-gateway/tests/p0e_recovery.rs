@@ -784,9 +784,11 @@ fn p0e_gate_reads_no_origin() {
     // Grep-level regression (plan §2.4): the approval gates
     // never read origin_device_id, so cross-context consumption
     // cannot depend on which device or worker created the row.
-    let candidates = ["src/server.rs", "services/mock-gateway/src/server.rs"];
+    // R0: the gate functions moved verbatim from server.rs to
+    // server/approvals.rs (crate split, zero behavior change).
+    let candidates = ["src/server/approvals.rs", "services/mock-gateway/src/server/approvals.rs"];
     let path = candidates.iter().find(|p| std::path::Path::new(p).exists())
-        .expect("server.rs next to the test package");
+        .expect("server/approvals.rs next to the test package");
     let src = std::fs::read_to_string(path).expect("read server.rs");
     for name in [
         "check_approval",

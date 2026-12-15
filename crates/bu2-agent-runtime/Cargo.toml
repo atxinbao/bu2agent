@@ -1,0 +1,14 @@
+[package]
+name = "bu2-agent-runtime"
+version = "0.1.0"
+edition = "2021"
+description = "Governed agent runtime: approval/effect governance and worker process primitives (R0)."
+
+[lib]
+name = "bu2_agent_runtime"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }

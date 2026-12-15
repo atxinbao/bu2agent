@@ -1,0 +1,15 @@
+[package]
+name = "bu2-storage-graph"
+version = "0.1.0"
+edition = "2021"
+description = "Single-file SQLite storage and graph tables for bu2agent (R0)."
+
+[lib]
+name = "bu2_storage_graph"
+path = "src/lib.rs"
+
+[dependencies]
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+bu2-agent-runtime = { path = "../bu2-agent-runtime" }

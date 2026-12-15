@@ -15,6 +15,12 @@ use sha2::{Digest, Sha256};
 
 use crate::server::AppState;
 
+// R0: `ApprovalBinding` and `binding_ref_matches` moved verbatim
+// to bu2-agent-runtime (`approval_store`); re-exported so
+// `crate::loop_engine::{ApprovalBinding, binding_ref_matches}`
+// keeps working.
+pub use crate::approval_store::{ApprovalBinding, binding_ref_matches};
+
 pub type BackendFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -88,27 +94,6 @@ pub fn digest(text: &str) -> ContentDigest {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ApprovalBinding {
-    pub loop_id: String,
-    pub call_id: usize,
-    pub tool: String,
-    /// Phase 2 (Q5): kept on the wire for client compatibility
-    /// (the desktop loop view requires this field), but no longer
-    /// a security input: the gate checks the (loop_id, call_id,
-    /// tool) reference triple plus the unified operation digest
-    /// stored on the approval record. The value carried here is
-    /// that same unified digest.
-    pub args_sha256: String,
-}
-
-/// Reference part of a loop binding: the (loop_id, call_id, tool)
-/// triple that identifies which call an approval authorizes. The
-/// parameters are bound separately by the operation digest, so a
-/// binding comparison must never again depend on `args_sha256`.
-pub fn binding_ref_matches(a: &ApprovalBinding, b: &ApprovalBinding) -> bool {
-    a.loop_id == b.loop_id && a.call_id == b.call_id && a.tool == b.tool
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResultSummary {
