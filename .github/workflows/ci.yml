@@ -66,9 +66,12 @@ jobs:
       - name: Check workspace for iOS
         run: cargo check --workspace --target aarch64-apple-ios
       # rustls-only red line (R0): no native-tls / openssl anywhere.
+      # grep matches comments too (the root Cargo.toml comment names
+      # the banned words), so full-line comments are excluded; a real
+      # dependency line (e.g. `openssl = "0.10"`) still trips the gate.
       - name: Reject native-tls / openssl
         run: |
-          if grep -rE "native-tls|openssl" Cargo.toml Cargo.lock crates/*/Cargo.toml services/mock-gateway/Cargo.toml; then
+          if grep -rE "native-tls|openssl" Cargo.toml Cargo.lock crates/*/Cargo.toml services/mock-gateway/Cargo.toml | grep -vE '^[^:]+:\s*#'; then
             echo "native-tls/openssl found; the workspace is rustls-only" >&2
             exit 1
           fi
