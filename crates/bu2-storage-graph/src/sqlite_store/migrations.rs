@@ -17,6 +17,16 @@ pub fn open_db(path: &Path) -> Result<Connection, String> {
         }
     }
     let mut conn = Connection::open(path).map_err(err)?;
+    // R1 CI #201: the migration below runs under a write
+    // lock. Without a busy timeout, opening the file
+    // while another connection holds a write lock (e.g.
+    // the search backfill writing a batch) fails at once
+    // with "database is locked" — the Windows
+    // `r1_backfill_indexes_pre_r1_rows` failure. Wait up
+    // to 5s, like the test helpers already do after open
+    // (too late for the migration itself).
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(err)?;
     conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
         .map_err(err)?;
     apply_migrations(&mut conn)?;
@@ -24,7 +34,18 @@ pub fn open_db(path: &Path) -> Result<Connection, String> {
 }
 
 pub fn apply_migrations(conn: &mut Connection) -> Result<(), String> {
-    let tx = conn.transaction().map_err(err)?;
+    // IMMEDIATE, not deferred: a deferred transaction
+    // upgrades from read to write at the first real
+    // write, and that upgrade fails at once with
+    // "database is locked" when another connection
+    // holds the write lock — the busy timeout does not
+    // cover it (probe: UPDATE after reads fails in
+    // ~30us, BEGIN IMMEDIATE waits and succeeds).
+    // Taking the write lock up front makes the whole
+    // migration wait it out instead (R1 CI #201).
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(err)?;
     tx.execute_batch("CREATE TABLE IF NOT EXISTS db_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);")
         .map_err(err)?;
     let version: i64 = tx
@@ -700,3 +721,56 @@ pub fn next_numbers(conn: &Connection) -> Result<(u64, u64, u64), String> {
     ))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// R1 CI #201: `open_db` migrates under a write
+    /// lock. A deferred transaction upgrades from read
+    /// to write at the first real write, and that
+    /// upgrade fails at once with "database is locked"
+    /// when another connection holds the write lock
+    /// (e.g. the search backfill writing a batch) —
+    /// the busy timeout does not cover the upgrade
+    /// (probe: UPDATE after reads fails in ~30us).
+    /// The migration must take the write lock up front
+    /// (BEGIN IMMEDIATE, which does wait) instead.
+    /// This is the Windows
+    /// `r1_backfill_indexes_pre_r1_rows` failure.
+    #[test]
+    fn open_db_waits_for_write_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "bu2agent-open-db-lock-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gateway.sqlite3");
+        drop(open_db(&path).expect("seed open"));
+        // Hold the write lock on a separate connection.
+        let holder = Connection::open(&path).expect("holder open");
+        holder
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("begin immediate");
+        let (tx, rx) = mpsc::channel();
+        let path2 = path.clone();
+        let handle = std::thread::spawn(move || {
+            let opened = open_db(&path2);
+            tx.send(opened.map(|_| ())).unwrap();
+        });
+        // Release the lock shortly after the opener
+        // starts waiting; it must succeed, not fail
+        // with "database is locked".
+        std::thread::sleep(Duration::from_millis(200));
+        holder.execute_batch("COMMIT").expect("commit");
+        let opened = rx.recv().expect("opener result");
+        assert!(
+            opened.is_ok(),
+            "open_db waits out a held write lock: {opened:?}"
+        );
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
