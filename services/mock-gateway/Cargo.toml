@@ -46,3 +46,12 @@ eventkit = "0.4"
 # the S-0 probe (the shell main process CAN prompt)
 # stand; the sidecar-identity premise they replaced is
 # recorded in `location_source.rs`.
+
+# The build script queries the Swift toolchain for its runtime
+# library paths (macOS only). serde_json is already a main
+# dependency, so this adds no new package to the lockfile.
+# An identical copy lives in crates/bu2-connectors: build-script
+# link args do not propagate downstream, so each crate whose own
+# artifacts link the Swift bridge needs its own copy (CI #199).
+[build-dependencies]
+serde_json = "1"
