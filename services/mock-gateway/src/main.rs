@@ -67,7 +67,15 @@ async fn main() {
             eprintln!("warning: gateway lockfile write failed: {detail}");
         }
     }
-    let served = mock_gateway::server::serve(listener, state).await;
+    let served = {
+        // R1: start the search backfill loop when the
+        // index is incomplete (it resumes from the
+        // cursor table and no-ops when every source is
+        // done). The manual POST /api/search/backfill
+        // trigger remains available either way.
+        mock_gateway::search_backfill::spawn_search_backfill(&state);
+        mock_gateway::server::serve(listener, state).await
+    };
     // Graceful stop (Ctrl-C): remove the lock, but only
     // if it still names this process.
     mock_gateway::gateway_lock::remove_lock_if_ours(lock_pid);

@@ -1096,6 +1096,7 @@ pub(crate) async fn notes_api_append(
                 &mut conn,
                 &note_id,
                 &new_body_hash,
+                &plaintext,
                 &idempotency_key,
                 &base_body_hash,
                 &text_hash,

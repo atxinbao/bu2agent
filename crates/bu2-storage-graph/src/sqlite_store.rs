@@ -66,6 +66,7 @@ pub mod executions;
 pub mod worker_runs;
 pub mod agent_events;
 pub mod agent_timers;
+pub mod search;
 
 pub use self::schema::*;
 pub use self::migrations::*;
@@ -86,6 +87,7 @@ pub use self::executions::*;
 pub use self::worker_runs::*;
 pub use self::agent_events::*;
 pub use self::agent_timers::*;
+pub use self::search::*;
 
 #[cfg(test)]
 mod tests {

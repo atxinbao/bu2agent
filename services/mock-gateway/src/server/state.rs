@@ -68,6 +68,12 @@ pub struct AppState {
     /// call sites cannot scan twice (a second scan would end
     /// the worker the first scan just created).
     pub(crate) recovery_scanned: Arc<Mutex<bool>>,
+    /// R1: the search backfill loop is running. The
+    /// flag lives in memory only (a crash clears it);
+    /// the durable resume state is the
+    /// `search_backfill_state` cursor table, so a
+    /// restart re-spawns the loop and resumes.
+    pub(crate) search_backfill_running: Arc<Mutex<bool>>,
     /// P0-E: the recovery scan failed. The migrated-domain
     /// surface is fail-closed (sqlite_broken is also set) and
     /// the production binary refuses to start (see main.rs).
@@ -610,6 +616,7 @@ impl AppState {
             sqlite_broken: Arc::new(Mutex::new(false)),
             current_worker_session: Arc::new(Mutex::new(None)),
             recovery_scanned: Arc::new(Mutex::new(false)),
+            search_backfill_running: Arc::new(Mutex::new(false)),
             recovery_failed: Arc::new(Mutex::new(false)),
             origin_device_id: "mac-local".to_string(),
             executor_step_claims: Arc::new(Mutex::new(std::collections::HashSet::new())),

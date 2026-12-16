@@ -474,9 +474,10 @@ async fn multi_call_ids_history_schema_and_bound_write_roundtrip() {
     // worker_wait (11 tools); MCL-1 adds imessage_threads
     // (12 tools); MCL-2 adds contacts_search (13 tools);
     // MCL-3 adds location_current (14 tools); AO4-J9 adds
-    // memory_read (15 tools);
+    // memory_read (15 tools); R1 adds context_search
+    // (16 tools);
     // the order matches tool_schemas().
-    assert_eq!(first["tools"].as_array().unwrap().len(), 15);
+    assert_eq!(first["tools"].as_array().unwrap().len(), 16);
     for (i, name) in [
         "fs_list",
         "fs_read",
@@ -493,6 +494,7 @@ async fn multi_call_ids_history_schema_and_bound_write_roundtrip() {
         "worker_run",
         "worker_wait",
         "memory_read",
+        "context_search",
     ]
     .iter()
     .enumerate()

@@ -305,6 +305,7 @@ const MANDATE_TOOLS: &[&str] = &[
     "worker.run",
     "worker.wait",
     "memory.read",
+    "context.search",
 ];
 
 /// The `allowed_json` document for a new Mandate

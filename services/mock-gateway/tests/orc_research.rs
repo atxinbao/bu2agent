@@ -865,16 +865,18 @@ async fn s2_main_and_research_loops_are_isolated() {
 
     // The summary reached the second Planner prompt
     // (request 3), while the main loop's model call
-    // (request 4) still saw the full 15-tool list
-    // (AO4-J9 adds memory_read to the main loop).
+    // (request 4) still saw the full 16-tool list
+    // (AO4-J9 adds memory_read to the main loop, R1
+    // adds context_search).
     assert!(
         fake.prompt_of(3).contains("MARKER-RESEARCH-7"),
         "second Planner prompt carries the summary: {}",
         fake.prompt_of(3)
     );
-    assert_eq!(fake.tool_names_of(4).len(), 15, "main loop tools");
+    assert_eq!(fake.tool_names_of(4).len(), 16, "main loop tools");
     assert!(fake.tool_names_of(4).contains(&"fs_write".to_string()));
     assert!(fake.tool_names_of(4).contains(&"memory_read".to_string()));
+    assert!(fake.tool_names_of(4).contains(&"context_search".to_string()));
 }
 
 /// S3: the research report lands as one Evidence row

@@ -888,6 +888,7 @@ pub(crate) async fn calendar_events_create(
                 &title,
                 location.as_deref(),
                 &notes_hash,
+                notes.as_deref(),
                 &idempotency_key,
                 &effect.effect_id,
                 &execution_id,
@@ -1057,5 +1058,46 @@ pub(crate) async fn calendar_event_get(
         )
             .into_response(),
         Err(err) => calendar_error_response(err),
+    }
+}
+
+// --- R1: calendar sync (Q-R1-01 (a)) ---
+//
+// POST /api/calendar/sync mirrors the backend's event
+// window into SQLite (`calendar_events`, EventKit
+// identifiers as primary keys) and indexes the new
+// rows in the same transaction — the mail / notes
+// sync precedent, for the source that had no sync
+// port. No Effect, no approval, no Outbox — fact
+// recording (red line 3). The fetch runs outside the
+// SQLite lock; the write is one transaction (rows +
+// events + cursor + index).
+pub(crate) async fn calendar_sync(State(state): State<AppState>) -> impl IntoResponse {
+    if state.sqlite_is_broken() {
+        return sqlite_error_response();
+    }
+    let Some(sqlite) = &state.sqlite else {
+        return sqlite_not_configured();
+    };
+    if state.sqlite_mode() != StateBackend::Sqlite {
+        return sqlite_not_configured();
+    }
+    let events = match state.calendar_backend.list_events() {
+        Ok(events) => events,
+        Err(err) => return calendar_error_response(err),
+    };
+    let mut conn = sqlite.lock().expect("sqlite lock");
+    match crate::calendar_store::record_calendar_sync(
+        &mut conn,
+        &events,
+        crate::calendar_store::CALENDAR_SOURCE_ID,
+        &state.origin_device_id,
+    ) {
+        Ok(result) => Json(serde_json::to_value(result).unwrap_or(serde_json::Value::Null))
+            .into_response(),
+        Err(detail) => {
+            eprintln!("warning: calendar sync failed ({detail})");
+            sqlite_error_response()
+        }
     }
 }

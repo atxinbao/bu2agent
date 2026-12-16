@@ -107,6 +107,14 @@ pub fn app(state: AppState) -> Router {
         .route("/api/calendar/events", post(crate::routes_data::calendar_events_create))
         .route("/api/calendar/events", get(crate::routes_data::calendar_events_list))
         .route("/api/calendar/events/{id}", get(crate::routes_data::calendar_event_get))
+        // R1: calendar sync (Q-R1-01 (a)) — the mirror
+        // the index reads; the live list above is
+        // unchanged.
+        .route("/api/calendar/sync", post(crate::routes_data::calendar_sync))
+        // R1: unified search + the manual backfill
+        // trigger (Q-R1-02 (a)兜底).
+        .route("/api/search", get(crate::routes_search::search))
+        .route("/api/search/backfill", post(crate::routes_search::search_backfill))
         // D1-6b-4: Notes read + write (SQLite v13).
         // Sync / list / get are the readers; create /
         // append / delete are the digest-bound writes.

@@ -2,7 +2,7 @@
 //! (zero behavior change; pure file move).
 
 
-pub const DB_SCHEMA_VERSION: i64 = 25;
+pub const DB_SCHEMA_VERSION: i64 = 26;
 
 /// Backend mode for the migrated domains. `Jsonl` is the
 /// pre-P0-D behaviour (SQLite absent or the emergency diagnostic
@@ -859,6 +859,97 @@ CREATE TABLE IF NOT EXISTS mailboxes (
 );
 CREATE INDEX IF NOT EXISTS idx_mailboxes_account ON mailboxes (account_id);
 CREATE INDEX IF NOT EXISTS idx_mailboxes_parent ON mailboxes (parent_mailbox_id);
+";
+
+/// R1 v26 step: unified search index — `source_payloads`
+/// (the single local fact source for item text),
+/// `context_chunks` (derived, discardable slices),
+/// the FTS5 external-content index over the chunks'
+/// jieba token stream, and the backfill cursor table.
+///
+/// `source_payloads.body_text` is the item's full
+/// cleaned searchable text: title line + body (mail:
+/// subject + body; notes: name + plaintext; contacts:
+/// display name / org / title / phones / emails /
+/// addresses joined; calendar: title + location +
+/// notes). `body_hash` is its sha256. The chunk layer
+/// is a pure function of this row (title /
+/// heading_path / occurred_at are stored here so a
+/// rebuild needs no other table). `deleted` is the
+/// tombstone, `privacy_scope` defaults `local`,
+/// `sync_seq` is the R6 sync reservation (0 in R1),
+/// `updated_at` is the last index write (ms).
+/// `context_chunks.chunk_id` is deterministic
+/// (`chunk-{source_type}-{source_id}-{n}`) so a
+/// rebuild re-inserts identical rows. `tokens_text`
+/// is the jieba space-joined token stream the FTS
+/// index is built from — derived data at the chunk
+/// layer, like `body_text`; the FTS table itself
+/// stores no content (`content='context_chunks'`).
+/// Triggers keep the FTS index in sync with chunk
+/// writes; the `content_rowid` is the chunks rowid.
+pub(crate) const SCHEMA_V26: &str = "
+CREATE TABLE IF NOT EXISTS source_payloads (
+    source_type TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    native_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    heading_path TEXT NOT NULL,
+    body_text TEXT NOT NULL,
+    body_hash TEXT NOT NULL,
+    occurred_at INTEGER NOT NULL,
+    privacy_scope TEXT NOT NULL DEFAULT 'local',
+    updated_at INTEGER NOT NULL,
+    sync_seq INTEGER NOT NULL DEFAULT 0,
+    deleted INTEGER NOT NULL DEFAULT 0,
+    origin_device_id TEXT NOT NULL,
+    PRIMARY KEY (source_type, source_id)
+);
+CREATE INDEX IF NOT EXISTS idx_source_payloads_native ON source_payloads (source_type, native_id);
+CREATE TABLE IF NOT EXISTS context_chunks (
+    chunk_id TEXT PRIMARY KEY,
+    source_type TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    native_id TEXT NOT NULL,
+    source_uri TEXT NOT NULL,
+    title TEXT NOT NULL,
+    heading_path TEXT NOT NULL,
+    body_text TEXT NOT NULL,
+    tokens_text TEXT NOT NULL,
+    chunk_index INTEGER NOT NULL,
+    occurred_at INTEGER NOT NULL,
+    privacy_scope TEXT NOT NULL DEFAULT 'local',
+    updated_at INTEGER NOT NULL,
+    sync_seq INTEGER NOT NULL DEFAULT 0,
+    deleted INTEGER NOT NULL DEFAULT 0,
+    origin_device_id TEXT NOT NULL,
+    UNIQUE (source_type, source_id, chunk_index)
+);
+CREATE INDEX IF NOT EXISTS idx_context_chunks_source_time ON context_chunks (source_type, occurred_at);
+CREATE INDEX IF NOT EXISTS idx_context_chunks_source ON context_chunks (source_id);
+CREATE VIRTUAL TABLE IF NOT EXISTS context_chunks_fts USING fts5(
+    tokens_text, content='context_chunks', content_rowid='rowid',
+    tokenize='unicode61'
+);
+CREATE TRIGGER IF NOT EXISTS trg_context_chunks_ai AFTER INSERT ON context_chunks BEGIN
+    INSERT INTO context_chunks_fts(rowid, tokens_text) VALUES (new.rowid, new.tokens_text);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_context_chunks_ad AFTER DELETE ON context_chunks BEGIN
+    INSERT INTO context_chunks_fts(context_chunks_fts, rowid, tokens_text) VALUES ('delete', old.rowid, old.tokens_text);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_context_chunks_au AFTER UPDATE ON context_chunks BEGIN
+    INSERT INTO context_chunks_fts(context_chunks_fts, rowid, tokens_text) VALUES ('delete', old.rowid, old.tokens_text);
+    INSERT INTO context_chunks_fts(rowid, tokens_text) VALUES (new.rowid, new.tokens_text);
+END;
+CREATE TABLE IF NOT EXISTS search_backfill_state (
+    source_type TEXT PRIMARY KEY,
+    last_rowid INTEGER NOT NULL DEFAULT 0,
+    last_source_id TEXT NOT NULL DEFAULT '',
+    processed INTEGER NOT NULL DEFAULT 0,
+    done INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    updated_ms INTEGER NOT NULL
+);
 ";
 
 /// MCL-4 v17 step: `sent_imessages` fact table.

@@ -307,7 +307,7 @@ async fn ow3_red_lines_no_events_no_secrets_no_bump() {
         "a read must not write events"
     );
     assert_eq!(h.schema_version(), DB_SCHEMA_VERSION);
-    assert_eq!(h.schema_version(), 25, "B2-3 bumps the schema to v25");
+    assert_eq!(h.schema_version(), 26, "R1 bumps the schema to v26");
 }
 
 #[tokio::test]

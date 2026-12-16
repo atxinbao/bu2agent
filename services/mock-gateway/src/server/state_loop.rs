@@ -861,6 +861,85 @@ impl AppState {
                 row.memory_id, row.layer, row.content
             ));
         }
+        // R1: loop-only cross-source full-text search —
+        // the read half of the unified index. The query
+        // comes from the loop's normalized args (q /
+        // limit / offset); the search itself is the
+        // same FTS5 MATCH + bm25 x time decay as GET
+        // /api/search. Read-only: no Effect, no
+        // approval. An unconfigured SQLite answers as
+        // unconfigured, never as an empty success. The
+        // arm sits BEFORE the file fallthrough below
+        // (like memory.read): the fallthrough indexes
+        // args["path"], which context.search args do
+        // not carry.
+        if tool == "context.search" {
+            let Some(query) = args.get("q").cloned() else {
+                return ToolOutcome::failed(ErrorCode::InvalidArguments);
+            };
+            if query.trim().is_empty() {
+                return ToolOutcome::failed(ErrorCode::InvalidArguments);
+            }
+            let limit: i64 = args
+                .get("limit")
+                .and_then(|value| value.parse::<i64>().ok())
+                .unwrap_or(10);
+            let offset: i64 = args
+                .get("offset")
+                .and_then(|value| value.parse::<i64>().ok())
+                .unwrap_or(0);
+            let Some(sqlite) = &self.sqlite else {
+                return ToolOutcome {
+                    status: crate::loop_engine::CallStatus::Failed,
+                    error: Some(ErrorCode::ToolFailed),
+                    body: "search not configured".to_string(),
+                };
+            };
+            let hits = {
+                let conn = sqlite.lock().expect("sqlite lock");
+                crate::sqlite_store::search_chunks(
+                    &conn,
+                    &query,
+                    None,
+                    None,
+                    None,
+                    limit,
+                    offset,
+                    crate::sqlite_store::now_ms() as i64,
+                )
+            };
+            let hits = match hits {
+                Ok(hits) => hits,
+                Err(_) => {
+                    return ToolOutcome {
+                        status: crate::loop_engine::CallStatus::Failed,
+                        error: Some(ErrorCode::ToolFailed),
+                        body: "search failed".to_string(),
+                    };
+                }
+            };
+            let results: Vec<serde_json::Value> = hits
+                .iter()
+                .map(|hit| {
+                    serde_json::json!({
+                        "source_type": hit.source_type,
+                        "source_id": hit.source_id,
+                        "native_id": hit.native_id,
+                        "title": hit.title,
+                        "snippet": hit.snippet,
+                        "score": hit.score,
+                        "deep_link": hit.deep_link,
+                    })
+                })
+                .collect();
+            return ToolOutcome::success(
+                serde_json::to_string(&serde_json::json!({
+                    "query": query,
+                    "results": results,
+                }))
+                .unwrap_or_default(),
+            );
+        }
         // R4-F2 (Q-R4F-01/02): loop-only read of one text
         // file under the resolved root — explicit
         // worktree_id wins, else the loop's binding, else

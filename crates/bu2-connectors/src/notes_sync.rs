@@ -74,8 +74,10 @@ use serde::{Deserialize, Serialize};
 use crate::notes_source::{CreatedNote, NoteView, NOTES_SOURCE_ID};
 use bu2_agent_runtime::operation_binding::sha256_hex;
 use bu2_storage_graph::sqlite_store::{
-    append_event, canonical_json, id_suffix, now_ms, update_source_cursor_tx,
+    append_event, canonical_json, id_suffix, now_ms, update_source_cursor_tx, IndexInput,
+    SOURCE_NOTES,
 };
+use bu2_storage_graph::sqlite_store::{index_source_payload, join_title_body, upsert_source_payload};
 
 fn err(detail: impl std::fmt::Display) -> String {
     format!("sqlite: {detail}")
@@ -336,6 +338,25 @@ pub fn record_sync(
             ],
         )
         .map_err(err)?;
+        // R1: the plaintext is in memory here — index
+        // it in the same transaction (payload + chunks).
+        // A re-sync skips the row above, so an indexed
+        // row is never rewritten here; the backfill
+        // covers rows synced before R1.
+        index_source_payload(
+            &tx,
+            &IndexInput {
+                source_type: SOURCE_NOTES,
+                source_id: row.note_id.clone(),
+                native_id: row.native_id.clone(),
+                title: row.name.clone(),
+                heading_path: format!("{folder}/{}", row.name),
+                body_text: join_title_body(&row.name, &note.plaintext),
+                occurred_at: row.updated_ms,
+                origin_device_id: origin_device_id.to_string(),
+            },
+            now,
+        )?;
         append_event(
             &tx,
             "note",
@@ -545,6 +566,23 @@ pub fn record_created(
         ],
     )
     .map_err(err)?;
+    // R1: the created note's plaintext is in memory
+    // (`created.plaintext`, the re-read) — index it in
+    // the same transaction (payload + chunks).
+    index_source_payload(
+        &tx,
+        &IndexInput {
+            source_type: SOURCE_NOTES,
+            source_id: row.note_id.clone(),
+            native_id: row.native_id.clone(),
+            title: row.name.clone(),
+            heading_path: format!("{folder}/{}", row.name),
+            body_text: join_title_body(&row.name, &created.plaintext),
+            occurred_at: row.updated_ms,
+            origin_device_id: origin_device_id.to_string(),
+        },
+        now,
+    )?;
     append_event(
         &tx,
         "note",
@@ -572,6 +610,10 @@ pub fn record_appended(
     conn: &mut Connection,
     note_id: &str,
     new_body_hash: &str,
+    // R1: the post-write re-read plaintext (the route
+    // has it in memory) — the payload is replaced, not
+    // merely re-hashed, so the new text is searchable.
+    new_plaintext: &str,
     idempotency_key: &str,
     base_body_hash: &str,
     text_hash: &str,
@@ -590,6 +632,20 @@ pub fn record_appended(
     .map_err(err)?;
     row.body_hash = new_body_hash.to_string();
     row.updated_ms = now;
+    upsert_source_payload(
+        &tx,
+        &IndexInput {
+            source_type: SOURCE_NOTES,
+            source_id: row.note_id.clone(),
+            native_id: row.native_id.clone(),
+            title: row.name.clone(),
+            heading_path: format!("{}/{}", row.folder, row.name),
+            body_text: join_title_body(&row.name, new_plaintext),
+            occurred_at: row.updated_ms,
+            origin_device_id: origin_device_id.to_string(),
+        },
+        now,
+    )?;
     append_event(
         &tx,
         "note",

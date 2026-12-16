@@ -63,8 +63,10 @@ use serde::{Deserialize, Serialize};
 use crate::mail_source::{normalize_subject, thread_id_for, MailError, MailSource, MessageView};
 use bu2_agent_runtime::operation_binding::{iso8601_to_ms, sha256_hex};
 use bu2_storage_graph::sqlite_store::{
-    append_event, canonical_json, id_suffix, now_ms, update_source_cursor_tx,
+    append_event, canonical_json, id_suffix, now_ms, update_source_cursor_tx, IndexInput,
+    SOURCE_MAIL,
 };
+use bu2_storage_graph::sqlite_store::{index_source_payload, join_title_body};
 
 /// The Registry row this sync writes against (D1-4
 /// local definition: the mail source registers as
@@ -292,6 +294,33 @@ pub fn record_sync(
             ],
         )
         .map_err(err)?;
+        // R1: the body is in memory here — index it in
+        // the same transaction (payload + chunks). A
+        // re-sync skips the row above, so an indexed
+        // row is never rewritten here; the backfill
+        // covers rows synced before R1.
+        let occurred_at = if row.date_ms > 0 {
+            row.date_ms
+        } else {
+            // Unknown mail date (never 1970): fall back
+            // to the sync time so time decay does not
+            // bury the item at the epoch.
+            row.created_ms as i64
+        };
+        index_source_payload(
+            &tx,
+            &IndexInput {
+                source_type: SOURCE_MAIL,
+                source_id: row.message_id.clone(),
+                native_id: row.native_id.clone(),
+                title: row.subject.clone(),
+                heading_path: row.subject.clone(),
+                body_text: join_title_body(&row.subject, &message.body_text),
+                occurred_at,
+                origin_device_id: origin_device_id.to_string(),
+            },
+            now as i64,
+        )?;
         append_event(
             &tx,
             "mail",

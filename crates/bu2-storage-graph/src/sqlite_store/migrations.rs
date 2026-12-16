@@ -361,6 +361,21 @@ pub fn apply_migrations(conn: &mut Connection) -> Result<(), String> {
         )
         .map_err(err)?;
     }
+    // R1 v26 step: unified search index
+    // (source_payloads + context_chunks + FTS5
+    // external-content table + backfill cursor).
+    // One transaction, v5–v25 style; the tables
+    // start empty — rows arrive only from the sync
+    // write paths and the backfill runner.
+    if version < 26 {
+        tx.execute_batch(SCHEMA_V26).map_err(err)?;
+        tx.execute(
+            "INSERT INTO db_meta (key, value) VALUES ('db_schema_version', '26')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [],
+        )
+        .map_err(err)?;
+    }
     // P0-E additive column: databases migrated by P0-D have no
     // worker_sessions.detail, but the approved plan's recovery
     // scan records its note ("process ended" / "clean shutdown")

@@ -103,6 +103,7 @@ pub fn background_tool_allowed(tool: &str) -> bool {
             | "git.read"
             | "worker.wait"
             | "memory.read"
+            | "context.search"
     )
 }
 

@@ -54,7 +54,12 @@ use bu2_agent_runtime::operation_binding::{
     contact_content_hash, contact_create_digest, contact_delete_digest, contact_update_digest,
     sha256_hex,
 };
-use bu2_storage_graph::sqlite_store::{append_event, update_source_cursor_tx, DB_SCHEMA_VERSION};
+use bu2_storage_graph::sqlite_store::{
+    append_event, update_source_cursor_tx, DB_SCHEMA_VERSION,
+};
+use bu2_storage_graph::sqlite_store::{
+    index_source_payload, join_title_body, IndexInput, SOURCE_CONTACTS,
+};
 
 /// The seeded contacts source id (the registry seed in
 /// `source_registry.rs` writes this row).
@@ -188,6 +193,58 @@ fn row_from_sqlite(row: &rusqlite::Row<'_>) -> rusqlite::Result<ContactRow> {
     })
 }
 
+/// The search index input for one contact card: the
+/// display name is the title, the body is the other
+/// plaintext fields (organization, job title, phones,
+/// emails, addresses — the birthday stays hash-only
+/// by design, Q-MCL-11, and is never indexed).
+/// Shared by the sync write path and the R1 backfill
+/// so the two can never disagree about a card's text.
+pub fn contact_index_input(
+    view: &ContactView,
+    contact_id: &str,
+    origin_device_id: &str,
+    now_ms: i64,
+) -> IndexInput {
+    let mut parts: Vec<String> = Vec::new();
+    for part in [
+        view.organization.clone(),
+        view.job_title.clone(),
+        view.phones.join(", "),
+        view.emails.join(", "),
+    ] {
+        if !part.trim().is_empty() {
+            parts.push(part);
+        }
+    }
+    for address in &view.addresses {
+        let joined = [
+            address.street.clone(),
+            address.city.clone(),
+            address.state.clone(),
+            address.postal_code.clone(),
+            address.country.clone(),
+        ]
+        .into_iter()
+        .filter(|piece| !piece.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(", ");
+        if !joined.is_empty() {
+            parts.push(joined);
+        }
+    }
+    IndexInput {
+        source_type: SOURCE_CONTACTS,
+        source_id: contact_id.to_string(),
+        native_id: view.native_id.clone(),
+        title: view.display_name.clone(),
+        heading_path: view.display_name.clone(),
+        body_text: join_title_body(&view.display_name, &parts.join("\n")),
+        occurred_at: now_ms,
+        origin_device_id: origin_device_id.to_string(),
+    }
+}
+
 /// Insert one new synced contact row + its
 /// `contact.synced` event in the caller's transaction.
 /// Returns `true` when the row was inserted, `false`
@@ -275,6 +332,18 @@ fn insert_contact_if_absent(
         ],
     )
     .map_err(|e| e.to_string())?;
+    // R1: the addresses are in memory here (the only
+    // place they exist as plaintext — the row stores
+    // only their hash) — index the card in the same
+    // transaction (payload + chunks). A re-sync skips
+    // the row above, so an indexed card is never
+    // rewritten here; the backfill covers cards synced
+    // before R1.
+    index_source_payload(
+        tx,
+        &contact_index_input(view, &row.contact_id, origin_device_id, now_ms),
+        now_ms,
+    )?;
     append_event(
         tx,
         "contacts",

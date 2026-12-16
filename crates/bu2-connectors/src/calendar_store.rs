@@ -38,9 +38,14 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use crate::calendar_backend::CreatedCalendarEvent;
+use crate::calendar_backend::{CalendarEvent, CreatedCalendarEvent};
 use bu2_agent_runtime::operation_binding::sha256_hex;
-use bu2_storage_graph::sqlite_store::{append_event, canonical_json, now_ms};
+use bu2_storage_graph::sqlite_store::{
+    append_event, canonical_json, now_ms, update_source_cursor_tx,
+};
+use bu2_storage_graph::sqlite_store::{
+    index_source_payload, join_title_body, IndexInput, SOURCE_CALENDAR,
+};
 
 /// The calendar source's Registry id (the `mail-source`
 /// precedent in `mail_sync.rs`).
@@ -162,7 +167,10 @@ pub fn find_by_effect_id(
 /// Effect itself is finished by the caller after this
 /// returns (row first, then terminal transition — a
 /// succeeded Effect must never exist without its fact
-/// row).
+/// row). `notes` is the request's notes text (R1: the
+/// created event is indexed in the same transaction,
+/// the notes-create precedent — a user-created event
+/// is searchable without waiting for a sync).
 #[allow(clippy::too_many_arguments)]
 pub fn record_calendar_event(
     conn: &mut Connection,
@@ -171,6 +179,7 @@ pub fn record_calendar_event(
     title: &str,
     location: Option<&str>,
     notes_hash: &str,
+    notes: Option<&str>,
     idempotency_key: &str,
     effect_id: &str,
     execution_id: &str,
@@ -218,6 +227,30 @@ pub fn record_calendar_event(
         ],
     )
     .map_err(err)?;
+    // R1: the created event's text is in memory here —
+    // index it in the same transaction (payload +
+    // chunks), so the event is searchable immediately.
+    let mut parts: Vec<&str> = Vec::new();
+    if let Some(location) = location.filter(|s| !s.trim().is_empty()) {
+        parts.push(location);
+    }
+    if let Some(notes) = notes.filter(|s| !s.trim().is_empty()) {
+        parts.push(notes);
+    }
+    index_source_payload(
+        &tx,
+        &IndexInput {
+            source_type: SOURCE_CALENDAR,
+            source_id: row.event_id.clone(),
+            native_id: row.event_id.clone(),
+            title: row.title.clone(),
+            heading_path: row.title.clone(),
+            body_text: join_title_body(&row.title, &parts.join("\n")),
+            occurred_at: row.start_ms,
+            origin_device_id: origin_device_id.to_string(),
+        },
+        now,
+    )?;
     append_event(
         &tx,
         "calendar",
@@ -230,6 +263,171 @@ pub fn record_calendar_event(
     )?;
     tx.commit().map_err(err)?;
     Ok(row)
+}
+
+/// Outcome of one calendar sync pass (the mail /
+/// notes sync result shape).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CalendarSyncResult {
+    pub synced_count: usize,
+    pub skipped_count: usize,
+    pub total_count: usize,
+    pub cursor: String,
+}
+
+/// The `calendar.synced` event payload: ids, lengths,
+/// and flags only — the created_payload field shape,
+/// every key on the redact whitelist.
+fn synced_payload(row: &CalendarEventRow) -> String {
+    canonical_json(&serde_json::json!({
+        "event_id": row.event_id,
+        "calendar_id": row.calendar_id,
+        "source_id": row.source_id,
+        "title_len": row.title.chars().count(),
+        "start_ms": row.start_ms,
+        "end_ms": row.end_ms,
+        "all_day": row.all_day,
+        "created_ms": row.created_ms,
+    }))
+}
+
+/// Record one calendar sync pass in a single
+/// transaction (Q-R1-01 (a)): mirror the backend's
+/// event window into `calendar_events` (the EventKit
+/// identifier is the primary key), one
+/// `calendar.synced` event per new row, then the
+/// cursor advances. Rows already present are skipped,
+/// never re-inserted (the mail/notes sync-only-adds
+/// precedent). Sync rows carry a synthetic
+/// idempotency key (`calendar-sync:{event_id}`) and
+/// no Effect — the notes-sync precedent for keyless
+/// sync rows, adapted: the calendar key column is
+/// NOT NULL, so the synthetic key stands in. An
+/// event without a calendar id cannot be stored and
+/// is skipped. New rows are indexed in the same
+/// transaction (payload + chunks).
+pub fn record_calendar_sync(
+    conn: &mut Connection,
+    events: &[CalendarEvent],
+    source_id: &str,
+    origin_device_id: &str,
+) -> Result<CalendarSyncResult, String> {
+    let tx = conn.transaction().map_err(err)?;
+    let now = now_ms() as i64;
+    let mut synced = 0usize;
+    let mut skipped = 0usize;
+    for event in events {
+        let Some(calendar_id) = event.calendar_id.clone() else {
+            skipped += 1;
+            continue;
+        };
+        let exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM calendar_events WHERE event_id = ?1",
+                params![event.event_id],
+                |_| Ok(true),
+            )
+            .optional()
+            .map_err(err)?
+            .is_some();
+        if exists {
+            skipped += 1;
+            continue;
+        }
+        let row = CalendarEventRow {
+            event_id: event.event_id.clone(),
+            source_id: source_id.to_string(),
+            calendar_id: calendar_id.clone(),
+            title: event.title.clone(),
+            start_ms: event.start_ms,
+            end_ms: event.end_ms,
+            all_day: event.all_day,
+            location: event.location.clone(),
+            notes_hash: calendar_notes_hash(event.notes.as_deref()),
+            idempotency_key: format!("calendar-sync:{}", event.event_id),
+            effect_id: String::new(),
+            policy_version: String::new(),
+            created_ms: now,
+            origin_device_id: origin_device_id.to_string(),
+        };
+        tx.execute(
+            &format!(
+                "INSERT INTO calendar_events ({CALENDAR_COLS})
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"
+            ),
+            params![
+                row.event_id,
+                row.source_id,
+                row.calendar_id,
+                row.title,
+                row.start_ms,
+                row.end_ms,
+                row.all_day,
+                row.location,
+                row.notes_hash,
+                row.idempotency_key,
+                row.effect_id,
+                row.policy_version,
+                row.created_ms,
+                row.origin_device_id,
+            ],
+        )
+        .map_err(err)?;
+        let mut parts: Vec<&str> = Vec::new();
+        if let Some(location) = row.location.as_deref().filter(|s| !s.trim().is_empty()) {
+            parts.push(location);
+        }
+        if let Some(notes) = event.notes.as_deref().filter(|s| !s.trim().is_empty()) {
+            parts.push(notes);
+        }
+        index_source_payload(
+            &tx,
+            &IndexInput {
+                source_type: SOURCE_CALENDAR,
+                source_id: row.event_id.clone(),
+                native_id: row.event_id.clone(),
+                title: row.title.clone(),
+                heading_path: row.title.clone(),
+                body_text: join_title_body(&row.title, &parts.join("\n")),
+                occurred_at: row.start_ms,
+                origin_device_id: origin_device_id.to_string(),
+            },
+            now,
+        )?;
+        append_event(
+            &tx,
+            "calendar",
+            &row.event_id,
+            "calendar.synced",
+            &synced_payload(&row),
+            origin_device_id,
+            now,
+            1,
+        )?;
+        synced += 1;
+    }
+    let mut ids: Vec<&str> = events.iter().map(|e| e.event_id.as_str()).collect();
+    ids.sort();
+    let cursor = sha256_hex(
+        serde_json::to_string(&ids)
+            .map_err(|e| e.to_string())?
+            .as_bytes(),
+    );
+    update_source_cursor_tx(&tx, source_id, &cursor)?;
+    let total: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM calendar_events WHERE source_id = ?1",
+            params![source_id],
+            |row| row.get(0),
+        )
+        .map_err(err)?;
+    tx.commit().map_err(err)?;
+    Ok(CalendarSyncResult {
+        synced_count: synced,
+        skipped_count: skipped,
+        total_count: total as usize,
+        cursor,
+    })
 }
 
 /// All created rows for the calendar source, oldest first.
