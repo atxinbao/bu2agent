@@ -8,6 +8,14 @@
 //! active toolchain for its runtime library paths and adds them
 //! as rpaths. macOS only; other platforms do nothing.
 //!
+//! This script MUST live in the crate that links the Swift bridge.
+//! It lived in services/mock-gateway until R0 moved
+//! `eventkit_backend` here; left behind, the bu2-connectors lib
+//! test binary had no Swift runtime rpath and died at load with
+//! `dyld: Library not loaded: @rpath/libswift_Concurrency.dylib`
+//! (CI #198, macOS only). The rpath also propagates downstream,
+//! so the gateway binary keeps its fix through this crate.
+//!
 //! The path is queried, never hardcoded: the toolchain location
 //! differs between machines (Xcode vs Command Line Tools, and
 //! CI runners), so a fixed path would break other machines.
