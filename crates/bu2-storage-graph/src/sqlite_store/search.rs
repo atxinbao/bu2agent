@@ -313,6 +313,13 @@ pub fn upsert_source_payload(
     )
     .map_err(err)?;
     insert_chunks_for(tx, input, now)?;
+    // R2 (Q-R2-06): the body changed, so promise
+    // edges bound to the old text are superseded —
+    // the next backfill (or re-run) re-derives them
+    // from the new text. A no-op rewrite returns
+    // early above, so unchanged bodies keep their
+    // edges.
+    supersede_edges_for_source(tx, input.source_type, &input.source_id, now)?;
     Ok(true)
 }
 
@@ -667,7 +674,7 @@ mod tests {
     fn open_test_db() -> Connection {
         let mut conn = Connection::open_in_memory().expect("in-memory db");
         apply_migrations(&mut conn).expect("migrate");
-        assert_eq!(schema_version(&conn).expect("version"), 26);
+        assert_eq!(schema_version(&conn).expect("version"), 27);
         conn
     }
 
@@ -995,7 +1002,7 @@ mod tests {
             .expect("v25 fixture");
         }
         let mut conn = open_db(&path).expect("reopen");
-        assert_eq!(schema_version(&conn).expect("version"), 26);
+        assert_eq!(schema_version(&conn).expect("version"), 27);
         for table in ["source_payloads", "context_chunks", "context_chunks_fts", "search_backfill_state"] {
             let count = count_table(&conn, table).expect("count");
             assert_eq!(count, 0, "{table} starts empty");
@@ -1010,7 +1017,107 @@ mod tests {
         assert_eq!(subject, "subj");
         // Re-applying migrations changes nothing.
         apply_migrations(&mut conn).expect("reapply");
-        assert_eq!(schema_version(&conn).expect("version again"), 26);
+        assert_eq!(schema_version(&conn).expect("version again"), 27);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_v26_to_v27_upgrades_and_keeps_old_rows() {
+        // A v26 database: db_meta says 26, one v10
+        // mail row, one v26 payload row, and one v12
+        // calendar row (whose DDL has no updated_ms
+        // column yet) exist. The v27 step must create
+        // the entity/edge tables, add updated_ms to
+        // calendar_events, and leave the old rows
+        // untouched.
+        let dir = std::env::temp_dir()
+            .join(format!("mock-sqlite-r2-v26-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("gateway.sqlite3");
+        {
+            let conn = Connection::open(&path).expect("open raw");
+            conn.execute_batch(
+                "CREATE TABLE db_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO db_meta VALUES ('db_schema_version', '26'), ('import_done', '0');
+                 CREATE TABLE mail_messages (
+                    message_id TEXT PRIMARY KEY, source_id TEXT NOT NULL,
+                    native_id TEXT NOT NULL, thread_id TEXT NOT NULL,
+                    subject TEXT NOT NULL, sender TEXT NOT NULL,
+                    date_ms INTEGER NOT NULL, body_hash TEXT NOT NULL,
+                    created_ms INTEGER NOT NULL, origin_device_id TEXT NOT NULL,
+                    deleted INTEGER NOT NULL DEFAULT 0, updated_ms INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE (source_id, native_id));
+                 INSERT INTO mail_messages VALUES
+                    ('mail-1', 'mail-source', '42', 't1', 'subj', 'a@b', 1, 'hash', 2, 'mac-local', 0, 0);
+                 CREATE TABLE source_payloads (
+                    source_type TEXT NOT NULL, source_id TEXT NOT NULL,
+                    native_id TEXT NOT NULL, title TEXT NOT NULL,
+                    heading_path TEXT NOT NULL, body_text TEXT NOT NULL,
+                    body_hash TEXT NOT NULL, occurred_at INTEGER NOT NULL,
+                    privacy_scope TEXT NOT NULL DEFAULT 'local',
+                    updated_at INTEGER NOT NULL, sync_seq INTEGER NOT NULL DEFAULT 0,
+                    deleted INTEGER NOT NULL DEFAULT 0,
+                    origin_device_id TEXT NOT NULL,
+                    PRIMARY KEY (source_type, source_id));
+                 INSERT INTO source_payloads VALUES
+                    ('mail', 'mail-1', '42', 'subj', 'subj', 'subj body', 'hash', 1,
+                     'local', 2, 0, 0, 'mac-local');
+                 CREATE TABLE calendar_events (
+                    event_id TEXT PRIMARY KEY, source_id TEXT NOT NULL,
+                    calendar_id TEXT NOT NULL, title TEXT NOT NULL,
+                    start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL,
+                    all_day INTEGER NOT NULL, location TEXT,
+                    notes_hash TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL UNIQUE,
+                    effect_id TEXT NOT NULL, policy_version TEXT NOT NULL,
+                    created_ms INTEGER NOT NULL, origin_device_id TEXT NOT NULL);
+                 INSERT INTO calendar_events VALUES
+                    ('ev-1', 'calendar-source', 'cal-1', 'standup', 1000, 2000, 0,
+                     NULL, 'nhash', 'calendar-sync:ev-1', '', '', 3, 'mac-local');",
+            )
+            .expect("v26 fixture");
+        }
+        let mut conn = open_db(&path).expect("reopen");
+        assert_eq!(schema_version(&conn).expect("version"), 27);
+        for table in [
+            "personal_entities",
+            "entity_identifiers",
+            "entity_links",
+            "bitemporal_edges",
+        ] {
+            let count = count_table(&conn, table).expect("count");
+            assert_eq!(count, 0, "{table} starts empty");
+        }
+        let subject: String = conn
+            .query_row(
+                "SELECT subject FROM mail_messages WHERE message_id = 'mail-1'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("old mail row");
+        assert_eq!(subject, "subj");
+        let payload: String = conn
+            .query_row(
+                "SELECT body_text FROM source_payloads WHERE source_type = 'mail' AND source_id = 'mail-1'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("old payload row");
+        assert_eq!(payload, "subj body");
+        // The pre-R2 calendar row gains the updated_ms
+        // column (NULL = never rescheduled).
+        let updated: Option<i64> = conn
+            .query_row(
+                "SELECT updated_ms FROM calendar_events WHERE event_id = 'ev-1'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("old calendar row");
+        assert_eq!(updated, None);
+        // Re-applying migrations changes nothing.
+        apply_migrations(&mut conn).expect("reapply");
+        assert_eq!(schema_version(&conn).expect("version again"), 27);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

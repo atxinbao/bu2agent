@@ -220,12 +220,22 @@ pub(crate) async fn email_sync(State(state): State<AppState>) -> impl IntoRespon
         Ok(messages) => messages,
         Err(err) => return mail_error_response(err, "sync"),
     };
+    // R2: the mailbox owner's address, best-effort,
+    // for promise-edge parties (Deviation D-1). A
+    // failed lookup only skips promise edges — the
+    // sync itself still runs.
+    let owner_email = state
+        .mail_source
+        .mailbox()
+        .ok()
+        .and_then(|info| info.address);
     let mut conn = sqlite.lock().expect("sqlite lock");
     match crate::mail_sync::record_sync(
         &mut conn,
         &messages,
         crate::mail_sync::MAIL_SOURCE_ID,
         &state.origin_device_id,
+        owner_email.as_deref(),
     ) {
         Ok(result) => Json(serde_json::to_value(result).unwrap_or(serde_json::Value::Null))
             .into_response(),

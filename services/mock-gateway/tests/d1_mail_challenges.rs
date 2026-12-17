@@ -480,7 +480,7 @@ async fn ch1_create_end_to_end() {
     assert_eq!(h.schema_version(), DB_SCHEMA_VERSION);
     // B2-3 bumps the schema to v25 (new
     // `mailboxes` table).
-    assert_eq!(DB_SCHEMA_VERSION, 26);
+    assert_eq!(DB_SCHEMA_VERSION, 27);
     assert_eq!(CHALLENGE_TTL_MS, 600_000);
     assert_eq!(CHALLENGE_MAX_ATTEMPTS, 3);
 

@@ -96,6 +96,7 @@ pub use bu2_connectors::calendar_store;
 pub use bu2_connectors::device_store;
 pub use bu2_connectors::device_backend;
 pub mod routes_search;
+pub mod routes_entities;
 pub mod search_backfill;
 
 // EventKit backend: macOS only. Other platforms compile without

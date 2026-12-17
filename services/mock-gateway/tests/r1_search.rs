@@ -716,10 +716,10 @@ fn empty_seeds() -> Seeds {
 /// R1: a fresh database migrates to v26 (the R1
 /// schema version); the new tables exist.
 #[tokio::test]
-async fn r1_schema_is_v26() {
+async fn r2_schema_is_v27() {
     let h = Harness::serve(empty_seeds()).await;
-    assert_eq!(h.schema_version(), 26);
-    assert_eq!(DB_SCHEMA_VERSION, 26);
+    assert_eq!(h.schema_version(), 27);
+    assert_eq!(DB_SCHEMA_VERSION, 27);
     let conn = h.db();
     for table in [
         "source_payloads",

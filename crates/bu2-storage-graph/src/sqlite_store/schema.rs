@@ -2,7 +2,7 @@
 //! (zero behavior change; pure file move).
 
 
-pub const DB_SCHEMA_VERSION: i64 = 26;
+pub const DB_SCHEMA_VERSION: i64 = 27;
 
 /// Backend mode for the migrated domains. `Jsonl` is the
 /// pre-P0-D behaviour (SQLite absent or the emergency diagnostic
@@ -950,6 +950,117 @@ CREATE TABLE IF NOT EXISTS search_backfill_state (
     last_error TEXT,
     updated_ms INTEGER NOT NULL
 );
+";
+
+/// R2 v27 step: entity unification + bitemporal
+/// fact edges (`personal_entities` /
+/// `entity_identifiers` / `entity_links` /
+/// `bitemporal_edges`).
+///
+/// `personal_entities` is the unified person: one
+/// row per real person, built from contacts cards
+/// (the backbone) plus mail senders. `display_name` /
+/// `organization` / `job_title` come from the most
+/// complete card (most non-empty fields wins, ties
+/// break by latest `updated_ms`); `deleted` is the
+/// tombstone (an entity is voided, never hard
+/// deleted — Q-R2-07).
+///
+/// `entity_identifiers` is one row per deterministic
+/// identity: `kind` is `email` or `phone`
+/// (`imessage_handle` / `git_email` reserved, not
+/// built in R2); `value_normalized` is the lowercase
+/// email or the de-formatted phone digits; UNIQUE
+/// (`kind`, `value_normalized`) is the hard merge
+/// constraint — one identifier belongs to exactly one
+/// entity.
+///
+/// `entity_links` is the traceability: one row per
+/// (entity, source row) pair, so an entity lookup can
+/// list every source row behind it. `conflict` marks
+/// links whose source row's identifiers resolve to
+/// more than one entity (no auto-merge; the conflict
+/// is visible, human disambiguation is later).
+///
+/// `bitemporal_edges` is the minimal fact-edge table:
+/// only two `edge_type` values in R2
+/// (`promised_to_send`, `scheduled`). `status` is the
+/// confirmation axis (`candidate` / `confirmed`),
+/// separate from the time axis. The four timestamps
+/// are the whole validity story (Q-R2-06 (a)): no
+/// `deleted` column on this table — `valid_at` is
+/// when the fact becomes true, `invalid_at` when it
+/// stops being true, `created_at` when the row was
+/// written, `expired_at` when the row was superseded;
+/// NULL means "not yet". Evidence is the A anchor
+/// (`source_type` / `source_id` / `body_hash`) plus
+/// the B auxiliary (`chunk_id` / `snippet`,
+/// nullable). `rule_id` / `rule_version` are filled
+/// only for rule-produced edges; `effect_id` only
+/// when a confirmation binds an Effect.
+pub(crate) const SCHEMA_V27: &str = "
+CREATE TABLE IF NOT EXISTS personal_entities (
+    entity_id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    organization TEXT NOT NULL DEFAULT '',
+    job_title TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    deleted INTEGER NOT NULL DEFAULT 0,
+    sync_seq INTEGER NOT NULL DEFAULT 0,
+    privacy_scope TEXT NOT NULL DEFAULT 'local',
+    origin_device_id TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS entity_identifiers (
+    entity_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    value_normalized TEXT NOT NULL,
+    source_type TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE (kind, value_normalized)
+);
+CREATE INDEX IF NOT EXISTS idx_entity_identifiers_entity ON entity_identifiers (entity_id);
+CREATE TABLE IF NOT EXISTS entity_links (
+    entity_id TEXT NOT NULL,
+    source_type TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    native_id TEXT NOT NULL,
+    conflict INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    UNIQUE (entity_id, source_type, source_id)
+);
+CREATE INDEX IF NOT EXISTS idx_entity_links_source ON entity_links (source_type, source_id);
+CREATE TABLE IF NOT EXISTS bitemporal_edges (
+    edge_id TEXT PRIMARY KEY,
+    edge_type TEXT NOT NULL,
+    subject_kind TEXT NOT NULL,
+    subject_id TEXT NOT NULL,
+    object_kind TEXT NOT NULL,
+    object_id TEXT NOT NULL,
+    due_ms INTEGER,
+    end_ms INTEGER,
+    status TEXT NOT NULL,
+    valid_at INTEGER NOT NULL,
+    invalid_at INTEGER,
+    created_at INTEGER NOT NULL,
+    expired_at INTEGER,
+    source_type TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    body_hash TEXT NOT NULL,
+    chunk_id TEXT,
+    snippet TEXT,
+    rule_id TEXT NOT NULL DEFAULT '',
+    rule_version TEXT NOT NULL DEFAULT '',
+    effect_id TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL,
+    sync_seq INTEGER NOT NULL DEFAULT 0,
+    privacy_scope TEXT NOT NULL DEFAULT 'local',
+    origin_device_id TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bitemporal_edges_subject ON bitemporal_edges (subject_id, valid_at);
+CREATE INDEX IF NOT EXISTS idx_bitemporal_edges_type ON bitemporal_edges (edge_type, valid_at);
+CREATE INDEX IF NOT EXISTS idx_bitemporal_edges_object ON bitemporal_edges (object_id, valid_at);
 ";
 
 /// MCL-4 v17 step: `sent_imessages` fact table.

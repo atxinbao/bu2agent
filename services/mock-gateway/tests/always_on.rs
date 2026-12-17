@@ -1207,9 +1207,9 @@ fn daytime_clock() -> sqlite_store::DispatcherClock {
 
 #[tokio::test]
 async fn schema_version_is_25() {
-    assert_eq!(DB_SCHEMA_VERSION, 26, "R1 bumps the schema to v26 (B2-3 added v25)");
+    assert_eq!(DB_SCHEMA_VERSION, 27, "R2 bumps the schema to v27 (R1 added v26)");
     let h = Harness::serve().await;
-    assert_eq!(h.schema_version(), 26);
+    assert_eq!(h.schema_version(), 27);
 }
 
 /// A1: ingest writes one row; the same
@@ -1631,7 +1631,7 @@ async fn b4_restart_keeps_unexpired_and_fires_expired() {
     let future_id = future["timer_id"].as_str().unwrap().to_string();
 
     h.restart().await;
-    assert_eq!(h.schema_version(), 26, "schema stays v26 across restart");
+    assert_eq!(h.schema_version(), 27, "schema stays v27 across restart");
     assert_eq!(h.count_agent_timers(), 2);
     assert_eq!(h.timer_status(&due_id), "active");
     assert_eq!(h.timer_status(&future_id), "active");

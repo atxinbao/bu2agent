@@ -32,7 +32,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::mail_sync::MAIL_SOURCE_ID;
 use bu2_agent_runtime::operation_binding::sha256_hex;
-use bu2_storage_graph::sqlite_store::{append_event, canonical_json, id_suffix, now_ms};
+use bu2_storage_graph::sqlite_store::{
+    append_event, canonical_json, id_suffix, now_ms, resolve_mail_sender_entity,
+};
 
 fn err(detail: impl std::fmt::Display) -> String {
     format!("sqlite: {detail}")
@@ -228,6 +230,22 @@ pub fn record_sent(
         ],
     )
     .map_err(err)?;
+    // R2: each recipient resolves to an entity and
+    // links the sent row (the backfill's sent step,
+    // kept current incrementally). No promise
+    // extraction here — the sent body is never
+    // stored.
+    for recipient in to_sorted {
+        resolve_mail_sender_entity(
+            &tx,
+            recipient,
+            "mail",
+            &row.sent_id,
+            &row.sent_id,
+            now,
+            origin_device_id,
+        )?;
+    }
     append_event(
         &tx,
         "mail",

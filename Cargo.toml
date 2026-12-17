@@ -31,3 +31,8 @@ sha2 = "0.10"
 # on upgrade (the rebuild is idempotent, see
 # sqlite_store::search::rebuild_index).
 jieba-rs = "0.12"
+# R2: uuid v4 for TEXT UUID primary keys
+# (personal_entities / bitemporal_edges). No other
+# features: v4 needs only getrandom, which is
+# already in the lockfile transitively.
+uuid = { version = "1", features = ["v4"] }

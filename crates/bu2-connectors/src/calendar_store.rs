@@ -44,7 +44,8 @@ use bu2_storage_graph::sqlite_store::{
     append_event, canonical_json, now_ms, update_source_cursor_tx,
 };
 use bu2_storage_graph::sqlite_store::{
-    index_source_payload, join_title_body, IndexInput, SOURCE_CALENDAR,
+    index_source_payload, insert_scheduled_edge, join_title_body, supersede_scheduled_edges,
+    IndexInput, SOURCE_CALENDAR,
 };
 
 /// The calendar source's Registry id (the `mail-source`
@@ -63,6 +64,9 @@ fn err(detail: impl std::fmt::Display) -> String {
 /// empty string when no notes were given).
 /// `policy_version` is the current Policy version at
 /// write time, for the Mandate audit trail (Q-D1-6b-23).
+/// `updated_ms` (R2) advances when a sync diff rewrites
+/// the row (a reschedule); NULL on pre-R2 rows means
+/// "never rescheduled" (the pre-R2 sync never diffed).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CalendarEventRow {
     pub event_id: String,
@@ -78,6 +82,7 @@ pub struct CalendarEventRow {
     pub effect_id: String,
     pub policy_version: String,
     pub created_ms: i64,
+    pub updated_ms: i64,
     pub origin_device_id: String,
 }
 
@@ -96,11 +101,12 @@ fn calendar_event_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Calendar
         effect_id: row.get(10)?,
         policy_version: row.get(11)?,
         created_ms: row.get(12)?,
-        origin_device_id: row.get(13)?,
+        updated_ms: row.get::<_, Option<i64>>(13)?.unwrap_or(0),
+        origin_device_id: row.get(14)?,
     })
 }
 
-const CALENDAR_COLS: &str = "event_id, source_id, calendar_id, title, start_ms, end_ms, all_day, location, notes_hash, idempotency_key, effect_id, policy_version, created_ms, origin_device_id";
+const CALENDAR_COLS: &str = "event_id, source_id, calendar_id, title, start_ms, end_ms, all_day, location, notes_hash, idempotency_key, effect_id, policy_version, created_ms, updated_ms, origin_device_id";
 
 /// The notes hash: sha256 of the notes text. The notes
 /// body itself is never stored and never enters an
@@ -202,12 +208,13 @@ pub fn record_calendar_event(
         effect_id: effect_id.to_string(),
         policy_version: policy_version.to_string(),
         created_ms: now,
+        updated_ms: now,
         origin_device_id: origin_device_id.to_string(),
     };
     tx.execute(
         &format!(
             "INSERT INTO calendar_events ({CALENDAR_COLS})
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
         ),
         params![
             row.event_id,
@@ -223,6 +230,7 @@ pub fn record_calendar_event(
             row.effect_id,
             row.policy_version,
             row.created_ms,
+            row.updated_ms,
             row.origin_device_id,
         ],
     )
@@ -250,6 +258,22 @@ pub fn record_calendar_event(
             origin_device_id: origin_device_id.to_string(),
         },
         now,
+    )?;
+    // R2: a created event gets its `scheduled` edge
+    // in the same transaction, so the "one current
+    // scheduled edge per event" invariant holds from
+    // creation (not only after a backfill or a sync
+    // diff). The edge evidence hash is the event's
+    // notes hash — the event row's content
+    // fingerprint, updated on every change.
+    insert_scheduled_edge(
+        &tx,
+        &row.event_id,
+        row.start_ms,
+        row.end_ms,
+        &row.notes_hash,
+        now,
+        origin_device_id,
     )?;
     append_event(
         &tx,
@@ -298,14 +322,18 @@ fn synced_payload(row: &CalendarEventRow) -> String {
 /// `calendar.synced` event per new row, then the
 /// cursor advances. Rows already present are skipped,
 /// never re-inserted (the mail/notes sync-only-adds
-/// precedent). Sync rows carry a synthetic
-/// idempotency key (`calendar-sync:{event_id}`) and
-/// no Effect — the notes-sync precedent for keyless
-/// sync rows, adapted: the calendar key column is
-/// NOT NULL, so the synthetic key stands in. An
-/// event without a calendar id cannot be stored and
-/// is skipped. New rows are indexed in the same
-/// transaction (payload + chunks).
+/// precedent) — unless a field changed (R2, Q-R2-03
+/// (a)): a reschedule rewrites the row (title /
+/// start / end / notes hash + `updated_ms`), the old
+/// `scheduled` edge is superseded, and a new edge is
+/// inserted. The UPDATE is load-bearing: without it
+/// the next sync would detect the same change again
+/// and supersede the edge a second time. A changed
+/// row counts as synced (it was written, not
+/// skipped). The search payload is NOT refreshed here
+/// (R1 index freeze for calendar — a known residual,
+/// see the R2 verification record); only the fact
+/// row and the edges move.
 pub fn record_calendar_sync(
     conn: &mut Connection,
     events: &[CalendarEvent],
@@ -321,17 +349,49 @@ pub fn record_calendar_sync(
             skipped += 1;
             continue;
         };
-        let exists: bool = tx
+        let existing: Option<(String, i64, i64, String)> = tx
             .query_row(
-                "SELECT 1 FROM calendar_events WHERE event_id = ?1",
+                "SELECT title, start_ms, end_ms, notes_hash FROM calendar_events WHERE event_id = ?1",
                 params![event.event_id],
-                |_| Ok(true),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()
-            .map_err(err)?
-            .is_some();
-        if exists {
-            skipped += 1;
+            .map_err(err)?;
+        if let Some((old_title, old_start, old_end, old_notes_hash)) = existing {
+            let new_notes_hash = calendar_notes_hash(event.notes.as_deref());
+            if old_title == event.title
+                && old_start == event.start_ms
+                && old_end == event.end_ms
+                && old_notes_hash == new_notes_hash
+            {
+                skipped += 1;
+                continue;
+            }
+            tx.execute(
+                "UPDATE calendar_events
+                 SET title = ?1, start_ms = ?2, end_ms = ?3, notes_hash = ?4, updated_ms = ?5
+                 WHERE event_id = ?6",
+                params![
+                    event.title,
+                    event.start_ms,
+                    event.end_ms,
+                    new_notes_hash,
+                    now,
+                    event.event_id
+                ],
+            )
+            .map_err(err)?;
+            supersede_scheduled_edges(&tx, &event.event_id, now)?;
+            insert_scheduled_edge(
+                &tx,
+                &event.event_id,
+                event.start_ms,
+                event.end_ms,
+                &new_notes_hash,
+                now,
+                origin_device_id,
+            )?;
+            synced += 1;
             continue;
         }
         let row = CalendarEventRow {
@@ -348,12 +408,13 @@ pub fn record_calendar_sync(
             effect_id: String::new(),
             policy_version: String::new(),
             created_ms: now,
+            updated_ms: now,
             origin_device_id: origin_device_id.to_string(),
         };
         tx.execute(
             &format!(
                 "INSERT INTO calendar_events ({CALENDAR_COLS})
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
             ),
             params![
                 row.event_id,
@@ -369,6 +430,7 @@ pub fn record_calendar_sync(
                 row.effect_id,
                 row.policy_version,
                 row.created_ms,
+                row.updated_ms,
                 row.origin_device_id,
             ],
         )
@@ -393,6 +455,20 @@ pub fn record_calendar_sync(
                 origin_device_id: origin_device_id.to_string(),
             },
             now,
+        )?;
+        // R2: a newly synced event gets its
+        // `scheduled` edge in the same transaction
+        // (the create-path precedent — the invariant
+        // is one live scheduled edge per event from
+        // the moment the row exists).
+        insert_scheduled_edge(
+            &tx,
+            &row.event_id,
+            row.start_ms,
+            row.end_ms,
+            &row.notes_hash,
+            now,
+            origin_device_id,
         )?;
         append_event(
             &tx,

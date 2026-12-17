@@ -67,6 +67,8 @@ pub mod worker_runs;
 pub mod agent_events;
 pub mod agent_timers;
 pub mod search;
+pub mod entities;
+pub mod promise_rules;
 
 pub use self::schema::*;
 pub use self::migrations::*;
@@ -88,6 +90,8 @@ pub use self::worker_runs::*;
 pub use self::agent_events::*;
 pub use self::agent_timers::*;
 pub use self::search::*;
+pub use self::entities::*;
+pub use self::promise_rules::*;
 
 #[cfg(test)]
 mod tests {

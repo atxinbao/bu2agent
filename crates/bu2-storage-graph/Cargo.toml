@@ -16,3 +16,6 @@ bu2-agent-runtime = { path = "../bu2-agent-runtime" }
 # R1: jieba-rs pre-tokenization for FTS5 (see the
 # workspace root for the version lock).
 jieba-rs = { workspace = true }
+# R2: uuid v4 for TEXT UUID primary keys
+# (personal_entities / bitemporal_edges).
+uuid = { workspace = true }

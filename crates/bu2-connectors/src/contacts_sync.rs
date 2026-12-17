@@ -58,7 +58,7 @@ use bu2_storage_graph::sqlite_store::{
     append_event, update_source_cursor_tx, DB_SCHEMA_VERSION,
 };
 use bu2_storage_graph::sqlite_store::{
-    index_source_payload, join_title_body, IndexInput, SOURCE_CONTACTS,
+    index_source_payload, join_title_body, resolve_contact_entity, IndexInput, SOURCE_CONTACTS,
 };
 
 /// The seeded contacts source id (the registry seed in
@@ -247,18 +247,19 @@ pub fn contact_index_input(
 
 /// Insert one new synced contact row + its
 /// `contact.synced` event in the caller's transaction.
-/// Returns `true` when the row was inserted, `false`
-/// when the contact already exists (including a
-/// tombstone: the exists check has NO `deleted = 0`
-/// filter, so a deleted contact is never resurrected
-/// by a later sync — the mail_sync.rs precedent).
+/// Returns the new contact id when the row was
+/// inserted, `None` when the contact already exists
+/// (including a tombstone: the exists check has NO
+/// `deleted = 0` filter, so a deleted contact is never
+/// resurrected by a later sync — the mail_sync.rs
+/// precedent).
 fn insert_contact_if_absent(
     tx: &Transaction<'_>,
     view: &ContactView,
     source_id: &str,
     origin_device_id: &str,
     now_ms: i64,
-) -> Result<bool, String> {
+) -> Result<Option<String>, String> {
     let exists = tx
         .query_row(
             "SELECT contact_id FROM contacts WHERE source_id = ?1 AND native_id = ?2",
@@ -268,7 +269,7 @@ fn insert_contact_if_absent(
         .optional()
         .map_err(|e| e.to_string())?;
     if exists.is_some() {
-        return Ok(false);
+        return Ok(None);
     }
     let next: i64 = tx
         .query_row(
@@ -354,7 +355,7 @@ fn insert_contact_if_absent(
         now_ms,
         DB_SCHEMA_VERSION,
     )?;
-    Ok(true)
+    Ok(Some(row.contact_id))
 }
 
 /// Record one sync into the `contacts` table from the
@@ -380,7 +381,28 @@ pub fn record_sync(
     let mut synced_count = 0usize;
     let mut skipped_count = 0usize;
     for contact in contacts {
-        if insert_contact_if_absent(&tx, contact, source_id, origin_device_id, now_ms)? {
+        if let Some(contact_id) =
+            insert_contact_if_absent(&tx, contact, source_id, origin_device_id, now_ms)?
+        {
+            // R2: a newly synced card joins the entity
+            // graph in the same transaction (one
+            // person, several cards → one entity, with
+            // a conflict flag when the card's
+            // identifiers span two entities).
+            resolve_contact_entity(
+                &tx,
+                &contact.display_name,
+                &contact.organization,
+                &contact.job_title,
+                &contact.phones,
+                &contact.emails,
+                SOURCE_CONTACTS,
+                &contact_id,
+                &contact.native_id,
+                now_ms,
+                now_ms,
+                origin_device_id,
+            )?;
             synced_count += 1;
         } else {
             skipped_count += 1;
@@ -643,6 +665,24 @@ pub fn record_contact_created(
         now_ms,
         DB_SCHEMA_VERSION,
     )?;
+    // R2: an app-created card joins the entity graph
+    // in the same transaction (the sync hook above,
+    // for the write path — otherwise a created card
+    // would unify only on the next backfill).
+    resolve_contact_entity(
+        &tx,
+        &row.display_name,
+        &row.organization,
+        &row.job_title,
+        &row.phones,
+        &row.emails,
+        SOURCE_CONTACTS,
+        &row.contact_id,
+        &row.native_id,
+        now_ms,
+        now_ms,
+        origin_device_id,
+    )?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok((row, true))
 }
@@ -727,6 +767,23 @@ pub fn record_contact_updated(
         origin_device_id,
         now_ms,
         DB_SCHEMA_VERSION,
+    )?;
+    // R2: the updated card re-resolves in the same
+    // transaction (new identifiers join its entity,
+    // or flag a conflict when they span two).
+    resolve_contact_entity(
+        &tx,
+        &updated.display_name,
+        &updated.organization,
+        &updated.job_title,
+        &updated.phones,
+        &updated.emails,
+        SOURCE_CONTACTS,
+        &updated.contact_id,
+        &updated.native_id,
+        now_ms,
+        now_ms,
+        origin_device_id,
     )?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(updated)

@@ -66,7 +66,10 @@ use bu2_storage_graph::sqlite_store::{
     append_event, canonical_json, id_suffix, now_ms, update_source_cursor_tx, IndexInput,
     SOURCE_MAIL,
 };
-use bu2_storage_graph::sqlite_store::{index_source_payload, join_title_body};
+use bu2_storage_graph::sqlite_store::{
+    chunk_id_for_sentence, ensure_owner_entity, extract_promises, index_source_payload,
+    insert_promise_edge, join_title_body, resolve_mail_sender_entity,
+};
 
 /// The Registry row this sync writes against (D1-4
 /// local definition: the mail source registers as
@@ -219,12 +222,22 @@ fn next_mail_number_tx(tx: &Transaction) -> Result<u64, String> {
 /// row + one `mail.synced` event per new message, then
 /// the mail-source cursor advances. Rows already
 /// present (same `(source_id, native_id)`) are skipped
-/// and counted, never re-inserted.
+/// and counted, never re-inserted. `owner_email` (R2)
+/// is the mailbox owner's address, best-effort from
+/// the mail source's `mailbox()`; it lets the promise
+/// rules name the promise's object (the owner).
+/// Without it, or without a sender email, no promise
+/// edge is created — the mail row and its index are
+/// unaffected (Deviation D-1 in the R2 verification
+/// record: inbound mail only; the promisor is the
+/// sender, "usually me" is not reachable from stored
+/// data — see that record).
 pub fn record_sync(
     conn: &mut Connection,
     messages: &[MessageView],
     source_id: &str,
     origin_device_id: &str,
+    owner_email: Option<&str>,
 ) -> Result<MailSyncResult, String> {
     let tx = conn.transaction().map_err(err)?;
     let mut next = next_mail_number_tx(&tx)?;
@@ -307,6 +320,7 @@ pub fn record_sync(
             // bury the item at the epoch.
             row.created_ms as i64
         };
+        let body_text = join_title_body(&row.subject, &message.body_text);
         index_source_payload(
             &tx,
             &IndexInput {
@@ -315,12 +329,53 @@ pub fn record_sync(
                 native_id: row.native_id.clone(),
                 title: row.subject.clone(),
                 heading_path: row.subject.clone(),
-                body_text: join_title_body(&row.subject, &message.body_text),
+                body_text: body_text.clone(),
                 occurred_at,
                 origin_device_id: origin_device_id.to_string(),
             },
             now as i64,
         )?;
+        // R2: resolve the sender entity and the owner
+        // entity, then run the promise rules over the
+        // same indexed text in the same transaction.
+        // The sender is resolved for every new mail
+        // (entity unification); the promise edges need
+        // both parties, so they are skipped when the
+        // owner address is unavailable.
+        let sender_entity = resolve_mail_sender_entity(
+            &tx,
+            &message.from,
+            SOURCE_MAIL,
+            &row.message_id,
+            &row.native_id,
+            now as i64,
+            origin_device_id,
+        )?;
+        if let (Some(sender_id), Some(owner_email)) = (sender_entity, owner_email) {
+            let owner_id =
+                ensure_owner_entity(&tx, owner_email, now as i64, origin_device_id)?;
+            for hit in extract_promises(&body_text, occurred_at) {
+                let chunk_id = chunk_id_for_sentence(
+                    &body_text,
+                    &hit.snippet,
+                    SOURCE_MAIL,
+                    &row.message_id,
+                );
+                insert_promise_edge(
+                    &tx,
+                    &sender_id,
+                    &owner_id,
+                    &hit,
+                    occurred_at,
+                    SOURCE_MAIL,
+                    &row.message_id,
+                    &row.body_hash,
+                    chunk_id.as_deref(),
+                    now as i64,
+                    origin_device_id,
+                )?;
+            }
+        }
         append_event(
             &tx,
             "mail",

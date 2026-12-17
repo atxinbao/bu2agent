@@ -115,6 +115,14 @@ pub fn app(state: AppState) -> Router {
         // trigger (Q-R1-02 (a)兜底).
         .route("/api/search", get(crate::routes_search::search))
         .route("/api/search/backfill", post(crate::routes_search::search_backfill))
+        // R2: entity queries + the manual backfill
+        // trigger (brief §4). The backfill POST is
+        // the third route of this batch (the brief's
+        // §7 counts only the two GETs) — the manual
+        // trigger §4 asks for.
+        .route("/api/entities", get(crate::routes_entities::entities_list))
+        .route("/api/entities/backfill", post(crate::routes_entities::entities_backfill))
+        .route("/api/entities/{entity_id}", get(crate::routes_entities::entity_get))
         // D1-6b-4: Notes read + write (SQLite v13).
         // Sync / list / get are the readers; create /
         // append / delete are the digest-bound writes.

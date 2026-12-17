@@ -218,9 +218,9 @@ fn is_hex64(value: &str) -> bool {
 
 #[tokio::test]
 async fn p1_draft_blueprint() {
-    assert_eq!(DB_SCHEMA_VERSION, 26, "R1 bumps the schema to v26 (B2-3 added v25)");
+    assert_eq!(DB_SCHEMA_VERSION, 27, "R2 bumps the schema to v27 (R1 added v26)");
     let h = Harness::serve().await;
-    assert_eq!(h.schema_version(), 26);
+    assert_eq!(h.schema_version(), 27);
     let task_id = h.make_task().await;
     let before = now_ms();
     let (status, plan) = h.post("/tasks/plan/draft", draft_body(&task_id)).await;
@@ -405,7 +405,7 @@ async fn p5_restart_consistency() {
     let task_id = h.make_task().await;
     let (_, plan) = h.post("/tasks/plan/draft", draft_body(&task_id)).await;
     h.restart().await;
-    assert_eq!(h.schema_version(), 26, "schema stays v26 across restart");
+    assert_eq!(h.schema_version(), 27, "schema stays v27 across restart");
     let (status, current) = h.get(&format!("/tasks/plan?task_id={task_id}")).await;
     assert_eq!(status, StatusCode::OK, "current plan after restart: {current}");
     assert_eq!(current, plan, "same plan object after restart");

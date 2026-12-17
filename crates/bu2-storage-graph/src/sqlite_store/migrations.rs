@@ -9,7 +9,7 @@ pub(crate) fn err(e: rusqlite::Error) -> String {
 
 /// Open (creating parent directories) and migrate a database
 /// file. Idempotent: re-opening an already-migrated file is a
-/// no-op, and the schema version ends at 4 either way.
+/// no-op, and the schema version ends at 27 either way.
 pub fn open_db(path: &Path) -> Result<Connection, String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -397,6 +397,32 @@ pub fn apply_migrations(conn: &mut Connection) -> Result<(), String> {
         )
         .map_err(err)?;
     }
+    // R2 v27 step: entity unification + bitemporal
+    // fact edges (personal_entities +
+    // entity_identifiers + entity_links +
+    // bitemporal_edges). One transaction, v5–v26
+    // style; the tables start empty — rows arrive
+    // only from the sync write paths and the backfill
+    // runner.
+    if version < 27 {
+        tx.execute_batch(SCHEMA_V27).map_err(err)?;
+        tx.execute(
+            "INSERT INTO db_meta (key, value) VALUES ('db_schema_version', '27')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [],
+        )
+        .map_err(err)?;
+    }
+    // R2 additive column: databases migrated before R2
+    // have no calendar_events.updated_ms. Nullable
+    // INTEGER backfill, idempotent, schema version
+    // stays 27 (column backfill, not a v28
+    // migration — the mail_messages.deleted /
+    // updated_ms precedent). Old rows read NULL,
+    // which the row reader treats as updated_ms = 0
+    // (never rescheduled — the pre-R2 sync never
+    // diffed, so no reschedule was ever recorded).
+    backfill_column_typed(&tx, "calendar_events", "updated_ms", "INTEGER")?;
     // P0-E additive column: databases migrated by P0-D have no
     // worker_sessions.detail, but the approved plan's recovery
     // scan records its note ("process ended" / "clean shutdown")
