@@ -10,6 +10,9 @@ members = [
     "crates/bu2-model-router",
     "crates/bu2-agent-runtime",
     "crates/bu2-connectors",
+    # R5: Local MCP Server (stdio + read-only tools +
+    # approval-gated write pilot).
+    "crates/bu2-mcp",
 ]
 resolver = "2"
 

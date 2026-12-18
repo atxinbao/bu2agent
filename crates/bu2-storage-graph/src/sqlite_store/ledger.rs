@@ -247,6 +247,57 @@ const REDACTED_PAYLOAD_FIELDS: &[&str] = &[
     // id (`mbox-N`) when nested, an id only, never the
     // parent's name.
     "parent_mailbox_id",
+    // R5 `mcp.read` / `mcp.write` fields (each added with
+    // its reason, per this helper's own rule):
+    // `tool` — the MCP tool name ("search" /
+    // "entity_search" / ...), a kind only, never content.
+    "tool",
+    // `query_hash` — sha256 of the search/entity query
+    // text, like `body_hash` for sent mail: the query is
+    // auditable without naming what was asked.
+    "query_hash",
+    // `result_ids` — the returned chunk / entity / memory
+    // ids, ids only, never titles, snippets or content.
+    "result_ids",
+    // `entity_id` — the entity's local id (`ent-N`), like
+    // `message_id` for synced mail.
+    "entity_id",
+    // `identifier_count` — how many identifiers the entity
+    // carries, a count only, never the identifier values.
+    "identifier_count",
+    // `link_count` — how many source links the entity
+    // carries, a count only.
+    "link_count",
+    // `edge_count` — how many currently valid edges the
+    // entity carries, a count only.
+    "edge_count",
+    // `layer` — the memory layer ("project" / "user" /
+    // "all"), a kind only, never content.
+    "layer",
+    // `memory_id` — the memory row's local id
+    // (`memory-N`), like `message_id` for synced mail.
+    "memory_id",
+    // `truncated` — whether the read was truncated, a
+    // boolean flag like `all_day`: no content.
+    "truncated",
+    // `char_count` — the full text's character count, like
+    // `subject_len` for mail: the text is auditable for
+    // size without naming it.
+    "char_count",
+    // `reminder_id` — the reminder's id, like `message_id`
+    // for synced mail.
+    "reminder_id",
+    // `approval_id` — the approval's local id
+    // (`approval-N` / `approval-mcp-N`), like `message_id`.
+    "approval_id",
+    // `effect_id` — the Effect's local id (`effect-N` /
+    // `effect-mcp-N`), like `message_id`.
+    "effect_id",
+    // `error` — a fixed error-code word
+    // (`invalid_arguments` / `not_found` / `tool_failed` /
+    // ...), a kind only: producers pass only the code
+    // constants, never free text or content.
+    "error",
 ];
 
 pub(crate) fn redact_event_payload(kind: &str, payload_json: &str) -> String {

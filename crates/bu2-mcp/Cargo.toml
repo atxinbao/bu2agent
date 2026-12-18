@@ -1,0 +1,31 @@
+[package]
+name = "bu2-mcp"
+version = "0.1.0"
+edition = "2021"
+description = "Local MCP server (stdio) for bu2agent: read-only search/entity/memory tools + one approval-gated write pilot (R5)."
+
+[lib]
+name = "bu2_mcp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bu2-mcp-server"
+path = "src/bin/bu2-mcp-server.rs"
+
+[dependencies]
+# R5 (Q-R5-04 (a)): rmcp 3.16.0, minimal feature set, no
+# default features (default pulls chrono, whose
+# RUSTSEC-2026-0543 advisory the rmcp README cites).
+# Wording copied from the R5 probe
+# (~/workspace/r5-probe-scratch/rmcp-probe/).
+rmcp = { version = "3.16", default-features = false, features = ["server", "transport-io", "macros"] }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# schemars 1.x: rmcp's `server` feature brings it, and the
+# `#[tool]` input schemas derive from it directly.
+schemars = "1"
+rusqlite = { workspace = true }
+bu2-storage-graph = { path = "../bu2-storage-graph" }
+bu2-agent-runtime = { path = "../bu2-agent-runtime" }
+bu2-connectors = { path = "../bu2-connectors" }

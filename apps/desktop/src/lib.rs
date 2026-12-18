@@ -23,6 +23,7 @@ pub mod credential_vault_client;
 pub mod permission_policy_client;
 pub mod model_client;
 pub mod config_client;
+pub mod mcp_config;
 pub mod peer_client;
 pub mod space_client;
 pub mod goals_client;
