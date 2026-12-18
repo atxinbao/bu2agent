@@ -115,6 +115,14 @@ pub fn app(state: AppState) -> Router {
         // trigger (Q-R1-02 (a)兜底).
         .route("/api/search", get(crate::routes_search::search))
         .route("/api/search/backfill", post(crate::routes_search::search_backfill))
+        // R3: the vector backfill trigger + its
+        // pause/resume entry (Q-R3-07 (a)). The
+        // pause route is the second route of this
+        // batch beyond the brief's +1: the brief
+        // counts only the trigger, and the pause
+        // entry is Q-R3-07's required control.
+        .route("/api/search/vector-backfill", post(crate::routes_search::search_vector_backfill))
+        .route("/api/search/vector-backfill/pause", post(crate::routes_search::search_vector_backfill_pause))
         // R2: entity queries + the manual backfill
         // trigger (brief §4). The backfill POST is
         // the third route of this batch (the brief's

@@ -575,7 +575,7 @@ async fn mb1_create_end_to_end() {
     assert_eq!(h.schema_version(), DB_SCHEMA_VERSION);
     // B2-3 bumps the schema to v25 (new `mailboxes`
     // table).
-    assert_eq!(DB_SCHEMA_VERSION, 27);
+    assert_eq!(DB_SCHEMA_VERSION, 28);
     h.verified_candidate(APPLE_CANDIDATE).await;
     let approval = h
         .approved_mailbox_create(Some(APPLE_CANDIDATE), "TestFolder", None, "mb-1")

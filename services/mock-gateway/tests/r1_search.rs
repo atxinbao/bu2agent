@@ -716,10 +716,10 @@ fn empty_seeds() -> Seeds {
 /// R1: a fresh database migrates to v26 (the R1
 /// schema version); the new tables exist.
 #[tokio::test]
-async fn r2_schema_is_v27() {
+async fn r3_schema_is_v28() {
     let h = Harness::serve(empty_seeds()).await;
-    assert_eq!(h.schema_version(), 27);
-    assert_eq!(DB_SCHEMA_VERSION, 27);
+    assert_eq!(h.schema_version(), 28);
+    assert_eq!(DB_SCHEMA_VERSION, 28);
     let conn = h.db();
     for table in [
         "source_payloads",
@@ -1385,4 +1385,78 @@ async fn r1_sync_events_carry_no_body_text() {
             );
         }
     }
+}
+
+/// R3: the manual vector backfill trigger on an
+/// empty database reports done (nothing lacks a
+/// vector), and the pause endpoint round-trips
+/// paused → resumed. No model is loaded in tests,
+/// so no backfill loop can start.
+#[tokio::test]
+async fn r3_vector_backfill_trigger_and_pause() {
+    let h = Harness::serve(empty_seeds()).await;
+    let (status, body) = h
+        .post_json("/api/search/vector-backfill", json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "done", "{body}");
+    assert_eq!(body["sources"], json!([]), "{body}");
+    let (status, body) = h
+        .post_json(
+            "/api/search/vector-backfill/pause",
+            json!({"paused": true}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "paused", "{body}");
+    let (status, body) = h
+        .post_json(
+            "/api/search/vector-backfill/pause",
+            json!({"paused": false}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "resumed", "{body}");
+}
+
+/// R3: with an unvectored chunk and no loaded
+/// model, the manual trigger reports
+/// `model_unavailable` (never a download), and
+/// GET /api/search still answers FTS-only — the
+/// degrade path, same envelope.
+#[tokio::test]
+async fn r3_vector_backfill_model_unavailable_and_fts_degrade() {
+    let h = Harness::serve(empty_seeds()).await;
+    {
+        let conn = h.db();
+        conn.execute(
+            "INSERT INTO context_chunks
+             (chunk_id, source_type, source_id, native_id, source_uri, title,
+              heading_path, body_text, tokens_text, chunk_index, occurred_at,
+              privacy_scope, updated_at, sync_seq, deleted, origin_device_id)
+             VALUES ('chunk-mail-eval-x-1', 'mail', 'eval-x', 'native-x', 'mail://eval-x',
+                     '通知', '通知', '合同要改期', '合同 要 改期', 1, 1794600000000,
+                     'local', 1794600000000, 0, 0, 'mac-local')",
+            [],
+        )
+        .unwrap();
+    }
+    let (status, body) = h
+        .post_json("/api/search/vector-backfill", json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "model_unavailable", "{body}");
+    let (status, body) = h.search("合同").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["count"], 1, "{body}");
+    // The envelope carries no chunk_id (R1 shape:
+    // source_id / native_id / deep_link trace the
+    // hit) — assert on those instead.
+    assert_eq!(body["results"][0]["source_type"], "mail", "{body}");
+    assert_eq!(body["results"][0]["source_id"], "eval-x", "{body}");
+    assert_eq!(body["results"][0]["deep_link"], "mail://eval-x", "{body}");
+    assert!(
+        body["results"][0]["score"].as_f64().unwrap() > 0.0,
+        "FTS-only score stays positive, higher is better: {body}"
+    );
 }

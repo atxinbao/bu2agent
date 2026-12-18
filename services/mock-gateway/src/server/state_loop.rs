@@ -861,18 +861,18 @@ impl AppState {
                 row.memory_id, row.layer, row.content
             ));
         }
-        // R1: loop-only cross-source full-text search —
-        // the read half of the unified index. The query
-        // comes from the loop's normalized args (q /
-        // limit / offset); the search itself is the
-        // same FTS5 MATCH + bm25 x time decay as GET
-        // /api/search. Read-only: no Effect, no
-        // approval. An unconfigured SQLite answers as
-        // unconfigured, never as an empty success. The
-        // arm sits BEFORE the file fallthrough below
-        // (like memory.read): the fallthrough indexes
-        // args["path"], which context.search args do
-        // not carry.
+        // R1/R3: loop-only cross-source hybrid search
+        // — the read half of the unified index. The
+        // query comes from the loop's normalized args
+        // (q / limit / offset); the search itself is
+        // the same RRF fusion (FTS + vector, k=60, x
+        // time decay) as GET /api/search. Read-only:
+        // no Effect, no approval. An unconfigured
+        // SQLite answers as unconfigured, never as an
+        // empty success. The arm sits BEFORE the file
+        // fallthrough below (like memory.read): the
+        // fallthrough indexes args["path"], which
+        // context.search args do not carry.
         if tool == "context.search" {
             let Some(query) = args.get("q").cloned() else {
                 return ToolOutcome::failed(ErrorCode::InvalidArguments);
@@ -895,9 +895,28 @@ impl AppState {
                     body: "search not configured".to_string(),
                 };
             };
+            // R3: the query embedding is computed
+            // outside the SQLite lock (candle, ~13ms
+            // warm); no loaded model degrades to
+            // FTS-only, and a failed embedding logs
+            // and degrades the same way.
+            let query_embedding = self
+                .embedder
+                .lock()
+                .expect("embedder lock")
+                .as_ref()
+                .map(|embedder| embedder.embed_one(&query));
+            let query_embedding = match query_embedding {
+                Some(Ok(vector)) => Some(vector),
+                Some(Err(detail)) => {
+                    eprintln!("warning: query embedding failed ({detail}); falling back to FTS-only");
+                    None
+                }
+                None => None,
+            };
             let hits = {
                 let conn = sqlite.lock().expect("sqlite lock");
-                crate::sqlite_store::search_chunks(
+                crate::sqlite_store::search_chunks_hybrid(
                     &conn,
                     &query,
                     None,
@@ -906,6 +925,8 @@ impl AppState {
                     limit,
                     offset,
                     crate::sqlite_store::now_ms() as i64,
+                    crate::sqlite_store::SearchMode::Hybrid,
+                    query_embedding.as_deref(),
                 )
             };
             let hits = match hits {

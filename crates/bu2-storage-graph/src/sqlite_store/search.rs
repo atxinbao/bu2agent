@@ -1,11 +1,15 @@
 //! sqlite_store::search — R1 unified search index.
 //!
-//! The index has three layers, all local SQLite:
+//! The index has four layers, all local SQLite:
 //! `source_payloads` (the single fact source for item
 //! text), `context_chunks` (derived, discardable
-//! slices of the payload text), and the FTS5
+//! slices of the payload text), the FTS5
 //! external-content table `context_chunks_fts` (the
-//! inverted index only — no content stored there).
+//! inverted index only — no content stored there),
+//! and — R3 — `context_chunks_vec` (one 512-dim
+//! embedding BLOB per chunk, the vector layer for
+//! hybrid search; derived and discardable like the
+//! chunks, re-derived by the vector backfill).
 //! Chunk text is jieba pre-tokenized (space-joined
 //! tokens in `tokens_text`, unicode61 on top); the
 //! query side tokenizes with the same Jieba so a
@@ -18,6 +22,10 @@
 //! Event payloads and logs carry ids and hashes only
 //! (the `redact_event_payload` choke point is
 //! untouched — indexing writes no events at all).
+//! Vectors are derived from the local text only;
+//! the embedding client (`sqlite_store::embedder`)
+//! never downloads and makes no network requests
+//! on a cache hit.
 
 use std::sync::OnceLock;
 
@@ -216,6 +224,54 @@ fn insert_chunks_for(
     Ok(chunks.len())
 }
 
+/// Write one chunk's vector row in the caller's
+/// transaction (upsert by chunk_id — the backfill
+/// and the re-embed after an upsert both land here,
+/// so a re-run never duplicates a row). The
+/// embedding is already computed when this runs:
+/// inference happens outside the transaction (see
+/// `embed_chunks_for_source`); this function only
+/// writes, so it never holds the write lock across
+/// a model call.
+fn upsert_vector_row(
+    tx: &Transaction<'_>,
+    chunk_id: &str,
+    embedding: &[f32],
+    now: i64,
+) -> Result<(), String> {
+    tx.execute(
+        "INSERT INTO context_chunks_vec (chunk_id, embedding, updated_ms)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(chunk_id) DO UPDATE SET
+          embedding = excluded.embedding,
+          updated_ms = excluded.updated_ms",
+        params![chunk_id, embedding_to_blob(embedding), now],
+    )
+    .map_err(err)?;
+    Ok(())
+}
+
+/// Delete the vector rows of one source's chunks in
+/// the caller's transaction — the vector delete
+/// rides the chunk delete (an upsert rewrites the
+/// chunks, so their vectors must go in the same tx,
+/// or a stale vector would outlive its text and
+/// keep ranking the old words).
+fn delete_vector_rows_for_source(
+    tx: &Transaction<'_>,
+    source_type: &str,
+    source_id: &str,
+) -> Result<(), String> {
+    tx.execute(
+        "DELETE FROM context_chunks_vec WHERE chunk_id IN
+         (SELECT chunk_id FROM context_chunks
+          WHERE source_type = ?1 AND source_id = ?2)",
+        params![source_type, source_id],
+    )
+    .map_err(err)?;
+    Ok(())
+}
+
 /// Index one item in the caller's transaction: insert
 /// its payload row and project its chunks. Returns
 /// `true` when the payload was new, `false` when the
@@ -307,6 +363,17 @@ pub fn upsert_source_payload(
         ],
     )
     .map_err(err)?;
+    // The old chunks' vectors go in the same tx as
+    // the chunk delete (see
+    // `delete_vector_rows_for_source`) — and BEFORE
+    // it: the vector delete finds the chunk ids by
+    // reading `context_chunks`, so it must run while
+    // the old rows are still there. The new chunks
+    // get their vectors from the vector backfill
+    // (woken after every sync / create / append by
+    // `spawn_vector_backfill`); `embed_chunks_for_source`
+    // is the same write used by the backfill tests.
+    delete_vector_rows_for_source(tx, input.source_type, &input.source_id)?;
     tx.execute(
         "DELETE FROM context_chunks WHERE source_type = ?1 AND source_id = ?2",
         params![input.source_type, input.source_id],
@@ -334,6 +401,12 @@ pub fn upsert_source_payload(
 pub fn rebuild_index(conn: &mut Connection) -> Result<(usize, usize), String> {
     let tx = conn.transaction().map_err(err)?;
     tx.execute("DELETE FROM context_chunks", [])
+        .map_err(err)?;
+    // The vector layer is derived from the chunks:
+    // a rebuild wipes it in the same tx (the
+    // backfill re-derives it from the new chunks —
+    // a stale vector must never survive a rebuild).
+    tx.execute("DELETE FROM context_chunks_vec", [])
         .map_err(err)?;
     let payloads: Vec<IndexInput> = {
         let mut stmt = tx
@@ -487,16 +560,19 @@ fn snippet_from_marked(body_text: &str, marked: &str) -> String {
     snippet
 }
 
-/// Search the chunk index. `source` filters one
-/// source type, `from_ms` / `to_ms` bound
-/// `occurred_at`, `limit` / `offset` page. Results
-/// are ordered by `bm25 * decay` ascending (bm25 is
-/// negative, so the most negative product — the best
-/// match, least decayed — comes first); `score` is
-/// the same product negated, so higher is better.
-/// An empty or un-tokenizable query returns no rows
-/// (never an error: a query with no tokens cannot
-/// match).
+/// Search the chunk index (the FTS-only leg — R1).
+/// `source` filters one source type, `from_ms` /
+/// `to_ms` bound `occurred_at`, `limit` / `offset`
+/// page. Results are ordered by `bm25 * decay`
+/// ascending (bm25 is negative, so the most negative
+/// product — the best match, least decayed — comes
+/// first); `score` is the same product negated, so
+/// higher is better. An empty or un-tokenizable
+/// query returns no rows (never an error: a query
+/// with no tokens cannot match). The hybrid form
+/// is `search_chunks_hybrid`; this function is the
+/// FTS-only leg it delegates to (eval baseline, and
+/// the degrade path when no model is loaded).
 #[allow(clippy::too_many_arguments)]
 pub fn search_chunks(
     conn: &Connection,
@@ -566,6 +642,371 @@ pub fn search_chunks(
                 }
             },
         )
+        .collect())
+}
+
+/// R3 hybrid search (Q-R3-03 (a)): FTS5 + pure-Rust
+/// brute-force cosine over `context_chunks_vec`,
+/// fused by RRF.
+///
+/// `RRF_K` is the RRF paper's standard constant
+/// (k=60) — a named constant, not a magic number;
+/// the eval set regresses k ∈ {10, 60, 100} (see
+/// `rrf_score_with_k` +
+/// `crates/bu2-storage-graph/tests/r3_eval.rs`).
+/// `HYBRID_TOP_N`
+/// is how many candidates each leg contributes
+/// before fusion; `limit` / `offset` apply AFTER
+/// fusion, never per leg.
+pub const RRF_K: f64 = 60.0;
+
+/// Candidates per leg before fusion (Q-R3-03: the
+/// brief's recommended 100).
+pub const HYBRID_TOP_N: i64 = 100;
+
+/// Which legs run in a hybrid search. The eval's
+/// FTS-only / vector-only对照走 this parameter,
+/// never HTTP (§5) — `GET /api/search` is always
+/// `Hybrid` when a model is loaded, `FtsOnly` when
+/// it is not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchMode {
+    /// The R1 leg only (`search_chunks` behavior,
+    /// bm25 x decay — the eval baseline and the
+    /// no-model degrade path).
+    FtsOnly,
+    /// The vector leg only (cosine ranking, RRF
+    /// single-leg score x decay).
+    VectorOnly,
+    /// Both legs, RRF fused (the default).
+    Hybrid,
+}
+
+/// One leg's candidate row: the hit fields plus the
+/// FTS `marked` text when the FTS leg found it (the
+/// snippet source); vector-only hits have no marked
+/// text and fall back to the chunk head.
+struct HybridCandidate {
+    chunk_id: String,
+    source_type: String,
+    source_id: String,
+    native_id: String,
+    title: String,
+    body_text: String,
+    occurred_at: i64,
+    marked: Option<String>,
+}
+
+/// The RRF contribution of a 1-based rank at a
+/// given k (1 / (k + rank)); a leg a chunk is
+/// absent from contributes 0.
+pub fn rrf_score_with_k(rank_1based: usize, k: f64) -> f64 {
+    1.0 / (k + rank_1based as f64)
+}
+
+/// The RRF contribution of a 1-based rank at the
+/// shipped constant `RRF_K`.
+pub fn rrf_score(rank_1based: usize) -> f64 {
+    rrf_score_with_k(rank_1based, RRF_K)
+}
+
+/// Cosine similarity (dot over norms; a zero-norm
+/// vector scores 0, never NaN). Real embeddings
+/// are L2-normalized, so this is the dot product
+/// for them — the norms are computed anyway so a
+/// non-normalized test vector still ranks sanely.
+fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+    let mut dot = 0.0f32;
+    let mut norm_a = 0.0f32;
+    let mut norm_b = 0.0f32;
+    for (x, y) in a.iter().zip(b.iter()) {
+        dot += x * y;
+        norm_a += x * x;
+        norm_b += y * y;
+    }
+    let denom = norm_a.sqrt() * norm_b.sqrt();
+    if denom == 0.0 {
+        0.0
+    } else {
+        dot / denom
+    }
+}
+
+/// The FTS leg: the same MATCH + bm25 as
+/// `search_chunks`, but ranked by raw bm25 only
+/// (the time decay is applied once, to the fused
+/// score — Q-R3-03: decay must act on the fusion,
+/// or an old semantic near-match would outrank a
+/// new exact match) and capped at Top-N with no
+/// paging (paging happens after fusion).
+fn fts_leg_top_n(
+    conn: &Connection,
+    match_expr: &str,
+    source: Option<&str>,
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
+    top_n: i64,
+) -> Result<Vec<HybridCandidate>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT c.chunk_id, c.source_type, c.source_id, c.native_id,
+                    c.title, c.body_text, c.occurred_at,
+                    highlight(context_chunks_fts, 0, char(1), char(2)) AS marked
+             FROM context_chunks_fts
+             JOIN context_chunks AS c ON c.rowid = context_chunks_fts.rowid
+             WHERE context_chunks_fts MATCH ?1
+               AND (?2 IS NULL OR c.source_type = ?2)
+               AND (?3 IS NULL OR c.occurred_at >= ?3)
+               AND (?4 IS NULL OR c.occurred_at <= ?4)
+               AND c.deleted = 0
+             ORDER BY bm25(context_chunks_fts) ASC
+             LIMIT ?5",
+        )
+        .map_err(err)?;
+    let rows = stmt
+        .query_map(
+            params![match_expr, source, from_ms, to_ms, top_n],
+            |row| {
+                Ok(HybridCandidate {
+                    chunk_id: row.get(0)?,
+                    source_type: row.get(1)?,
+                    source_id: row.get(2)?,
+                    native_id: row.get(3)?,
+                    title: row.get(4)?,
+                    body_text: row.get(5)?,
+                    occurred_at: row.get(6)?,
+                    marked: Some(row.get(7)?),
+                })
+            },
+        )
+        .map_err(err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(err)?;
+    Ok(rows)
+}
+
+/// The vector leg: read every stored vector for the
+/// filtered chunks and rank by cosine to the query
+/// embedding in Rust (pure brute-force scan — probe
+/// D measured N=2,743 at p50 1.445ms; the BLOB read
+/// is the same pass). Rows whose BLOB is not
+/// exactly 512 little-endian f32 values are
+/// skipped, never trusted. Returns the Top-N by
+/// cosine, best first.
+fn vector_leg_top_n(
+    conn: &Connection,
+    query_embedding: &[f32],
+    source: Option<&str>,
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
+    top_n: i64,
+) -> Result<Vec<HybridCandidate>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT c.chunk_id, c.source_type, c.source_id, c.native_id,
+                    c.title, c.body_text, c.occurred_at, v.embedding
+             FROM context_chunks_vec AS v
+             JOIN context_chunks AS c ON c.chunk_id = v.chunk_id
+             WHERE (?1 IS NULL OR c.source_type = ?1)
+               AND (?2 IS NULL OR c.occurred_at >= ?2)
+               AND (?3 IS NULL OR c.occurred_at <= ?3)
+               AND c.deleted = 0",
+        )
+        .map_err(err)?;
+    let rows = stmt
+        .query_map(
+            params![source, from_ms, to_ms],
+            |row| {
+                Ok((
+                    HybridCandidate {
+                        chunk_id: row.get(0)?,
+                        source_type: row.get(1)?,
+                        source_id: row.get(2)?,
+                        native_id: row.get(3)?,
+                        title: row.get(4)?,
+                        body_text: row.get(5)?,
+                        occurred_at: row.get(6)?,
+                        marked: None,
+                    },
+                    row.get::<_, Vec<u8>>(7)?,
+                ))
+            },
+        )
+        .map_err(err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(err)?;
+    let mut scored: Vec<(f32, HybridCandidate)> = rows
+        .into_iter()
+        .filter_map(|(candidate, blob)| {
+            let embedding = embedding_from_blob(&blob)?;
+            let score = cosine_similarity(query_embedding, &embedding);
+            Some((score, candidate))
+        })
+        .collect();
+    // Best cosine first; chunk_id breaks ties so the
+    // leg order is deterministic (the R1 tiebreaker
+    // residual, applied per leg as well as fused).
+    scored.sort_by(|(score_a, cand_a), (score_b, cand_b)| {
+        score_b
+            .partial_cmp(score_a)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| cand_a.chunk_id.cmp(&cand_b.chunk_id))
+    });
+    scored.truncate(top_n.max(0) as usize);
+    Ok(scored.into_iter().map(|(_, candidate)| candidate).collect())
+}
+
+/// Hybrid search: FTS Top-N + vector Top-N, RRF
+/// fused (k=`RRF_K`), then x 180-day half-life
+/// decay, ordered by fused score desc with the
+/// `chunk_id` tiebreaker (the R1 residual, fixed
+/// here), `limit` / `offset` applied after fusion.
+/// `score` is the fused score (higher is better —
+/// the same direction as the FTS-only score, a
+/// different unit: RRF sums, not bm25).
+///
+/// The query embedding is precomputed by the
+/// caller (candle, outside the SQLite lock — the
+/// query embedding takes ~13ms warm, and holding
+/// the connection lock across it would stall
+/// writers). A query with no FTS tokens still runs
+/// the vector leg (it is embeddable, just not
+/// tokenizable); a missing embedding degrades to
+/// FTS-only instead of failing.
+#[allow(clippy::too_many_arguments)]
+pub fn search_chunks_hybrid(
+    conn: &Connection,
+    query: &str,
+    source: Option<&str>,
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
+    limit: i64,
+    offset: i64,
+    now: i64,
+    mode: SearchMode,
+    query_embedding: Option<&[f32]>,
+) -> Result<Vec<SearchHit>, String> {
+    search_chunks_hybrid_with_k(
+        conn,
+        query,
+        source,
+        from_ms,
+        to_ms,
+        limit,
+        offset,
+        now,
+        mode,
+        query_embedding,
+        RRF_K,
+    )
+}
+
+/// The k-parameterized form of
+/// `search_chunks_hybrid` (same behavior at
+/// k=`RRF_K`): the eval set
+/// (`crates/bu2-storage-graph/tests/r3_eval.rs`)
+/// runs the same queries at k ∈ {10, 60, 100} and
+/// compares hit@10 before settling k. Production
+/// callers use `search_chunks_hybrid` (k=60).
+#[allow(clippy::too_many_arguments)]
+pub fn search_chunks_hybrid_with_k(
+    conn: &Connection,
+    query: &str,
+    source: Option<&str>,
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
+    limit: i64,
+    offset: i64,
+    now: i64,
+    mode: SearchMode,
+    query_embedding: Option<&[f32]>,
+    rrf_k: f64,
+) -> Result<Vec<SearchHit>, String> {
+    if mode == SearchMode::FtsOnly {
+        return search_chunks(conn, query, source, from_ms, to_ms, limit, offset, now);
+    }
+    // No query embedding: the vector leg cannot run
+    // — degrade to FTS-only, never fail the search
+    // (the no-model path; the gateway only calls
+    // Hybrid when the embedder is loaded).
+    let Some(query_embedding) = query_embedding else {
+        return search_chunks(conn, query, source, from_ms, to_ms, limit, offset, now);
+    };
+    let match_expr = match_expression(query);
+    let mut by_chunk: std::collections::HashMap<String, (HybridCandidate, Option<usize>, Option<usize>)> =
+        std::collections::HashMap::new();
+    if mode == SearchMode::Hybrid {
+        if let Some(match_expr) = &match_expr {
+            for (index, candidate) in fts_leg_top_n(conn, match_expr, source, from_ms, to_ms, HYBRID_TOP_N)?
+                .into_iter()
+                .enumerate()
+            {
+                // FTS chunk ids are unique per leg, so
+                // this is always a fresh entry.
+                by_chunk.insert(candidate.chunk_id.clone(), (candidate, Some(index), None));
+            }
+        }
+    }
+    if mode == SearchMode::Hybrid || mode == SearchMode::VectorOnly {
+        for (index, candidate) in vector_leg_top_n(conn, query_embedding, source, from_ms, to_ms, HYBRID_TOP_N)?
+            .into_iter()
+            .enumerate()
+        {
+            match by_chunk.entry(candidate.chunk_id.clone()) {
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    entry.get_mut().2 = Some(index);
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert((candidate, None, Some(index)));
+                }
+            }
+        }
+    }
+    let mut fused: Vec<(f64, HybridCandidate)> = by_chunk
+        .into_iter()
+        .map(|(_, (candidate, fts_rank, vec_rank))| {
+            let rrf = fts_rank
+                .map(|rank| rrf_score_with_k(rank + 1, rrf_k))
+                .unwrap_or(0.0)
+                + vec_rank
+                    .map(|rank| rrf_score_with_k(rank + 1, rrf_k))
+                    .unwrap_or(0.0);
+            let score = rrf * decay_factor(now, candidate.occurred_at);
+            (score, candidate)
+        })
+        .collect();
+    // Fused score desc, chunk_id asc (the R1
+    // tiebreaker residual — a fused tie is stable
+    // and independent of leg iteration order).
+    fused.sort_by(|(score_a, cand_a), (score_b, cand_b)| {
+        score_b
+            .partial_cmp(score_a)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| cand_a.chunk_id.cmp(&cand_b.chunk_id))
+    });
+    let offset = offset.max(0) as usize;
+    let limit = limit.max(0) as usize;
+    Ok(fused
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .map(|(score, candidate)| {
+            let snippet = match &candidate.marked {
+                Some(marked) => snippet_from_marked(&candidate.body_text, marked),
+                None => candidate.body_text.chars().take(160).collect(),
+            };
+            SearchHit {
+                deep_link: deep_link(&candidate.source_type, &candidate.source_id),
+                snippet,
+                chunk_id: candidate.chunk_id,
+                source_type: candidate.source_type,
+                source_id: candidate.source_id,
+                native_id: candidate.native_id,
+                title: candidate.title,
+                score,
+                occurred_at: candidate.occurred_at,
+            }
+        })
         .collect())
 }
 
@@ -667,6 +1108,339 @@ pub fn advance_backfill_cursor(
     Ok(())
 }
 
+/// One vector backfill cursor row
+/// (`vector_backfill_state`): the resume/progress
+/// record for one source's vector backfill. Unlike
+/// the search backfill cursor, `last_rowid` is a
+/// progress marker, not a strict resume position:
+/// each batch takes the lowest-rowid chunks that
+/// still lack a vector (a sync during the backfill
+/// can add chunks below the marker), so a crash
+/// simply re-runs the same query and the upsert
+/// makes it idempotent. `done` means no chunk of
+/// the source lacks a vector — it is recomputed
+/// after every batch, never trusted from an old
+/// run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VectorBackfillState {
+    pub source_type: String,
+    pub last_rowid: i64,
+    pub last_chunk_id: String,
+    pub processed: i64,
+    pub done: bool,
+    pub last_error: Option<String>,
+    pub updated_ms: i64,
+}
+
+fn vector_backfill_state_from_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<VectorBackfillState> {
+    Ok(VectorBackfillState {
+        source_type: row.get(0)?,
+        last_rowid: row.get(1)?,
+        last_chunk_id: row.get(2)?,
+        processed: row.get(3)?,
+        done: row.get::<_, i64>(4)? != 0,
+        last_error: row.get(5)?,
+        updated_ms: row.get(6)?,
+    })
+}
+
+pub fn get_vector_backfill_state(
+    conn: &Connection,
+    source_type: &str,
+) -> Result<Option<VectorBackfillState>, String> {
+    conn.query_row(
+        "SELECT source_type, last_rowid, last_chunk_id, processed, done, last_error, updated_ms
+         FROM vector_backfill_state WHERE source_type = ?1",
+        params![source_type],
+        vector_backfill_state_from_row,
+    )
+    .optional()
+    .map_err(err)
+}
+
+pub fn list_vector_backfill_states(
+    conn: &Connection,
+) -> Result<Vec<VectorBackfillState>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT source_type, last_rowid, last_chunk_id, processed, done, last_error, updated_ms
+             FROM vector_backfill_state ORDER BY source_type ASC",
+        )
+        .map_err(err)?;
+    let rows = stmt
+        .query_map([], vector_backfill_state_from_row)
+        .map_err(err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(err)?;
+    Ok(rows)
+}
+
+/// Advance one source's vector backfill state in
+/// the caller's transaction (the state moves with
+/// the batch it covers — one transaction per batch,
+/// so a crash resumes at the next unvectored
+/// chunk). `processed_delta` counts vectors newly
+/// written in this step; `done` flips when the
+/// caller found no unvectored chunk left.
+#[allow(clippy::too_many_arguments)]
+pub fn advance_vector_backfill_cursor(
+    tx: &Transaction<'_>,
+    source_type: &str,
+    last_rowid: i64,
+    last_chunk_id: &str,
+    processed_delta: i64,
+    done: bool,
+    last_error: Option<&str>,
+    now: i64,
+) -> Result<(), String> {
+    tx.execute(
+        "INSERT INTO vector_backfill_state
+         (source_type, last_rowid, last_chunk_id, processed, done, last_error, updated_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(source_type) DO UPDATE SET
+          last_rowid = excluded.last_rowid,
+          last_chunk_id = excluded.last_chunk_id,
+          processed = vector_backfill_state.processed + excluded.processed,
+          done = excluded.done,
+          last_error = excluded.last_error,
+          updated_ms = excluded.updated_ms",
+        params![
+            source_type,
+            last_rowid,
+            last_chunk_id,
+            processed_delta,
+            done as i64,
+            last_error,
+            now,
+        ],
+    )
+    .map_err(err)?;
+    Ok(())
+}
+
+/// The embed callback the vector write paths take:
+/// texts in, one 512-dim vector per text out (the
+/// type alias exists because the bare `&dyn Fn`
+/// signature trips clippy's `type_complexity`).
+pub type EmbedFn<'a> = &'a dyn Fn(&[&str]) -> Result<Vec<Vec<f32>>, String>;
+
+/// Embed every chunk of one source item that has no
+/// vector row yet (the sync-time follow-up: chunk
+/// rows land first, vectors follow). The chunk
+/// texts are read, the `embed` call runs OUTSIDE
+/// any transaction (inference takes ~13ms per text
+/// warm — holding the write lock across it would
+/// stall sync and backfill), and the vector rows
+/// land in one transaction after. Returns the
+/// number of vectors written. A chunk that already
+/// has a vector is skipped, so the call is
+/// idempotent; a `deleted = 1` chunk is never
+/// embedded (its vector row is deleted with it).
+pub fn embed_chunks_for_source(
+    conn: &mut Connection,
+    source_type: &str,
+    source_id: &str,
+    embed: EmbedFn<'_>,
+    now: i64,
+) -> Result<usize, String> {
+    let missing: Vec<(String, String)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT c.chunk_id, c.body_text FROM context_chunks AS c
+                 WHERE c.source_type = ?1 AND c.source_id = ?2 AND c.deleted = 0
+                   AND NOT EXISTS (SELECT 1 FROM context_chunks_vec AS v
+                                   WHERE v.chunk_id = c.chunk_id)
+                 ORDER BY c.chunk_index ASC",
+            )
+            .map_err(err)?;
+        let rows = stmt
+            .query_map(
+                params![source_type, source_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .map_err(err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(err)?;
+        rows
+    };
+    if missing.is_empty() {
+        return Ok(0);
+    }
+    let texts: Vec<&str> = missing.iter().map(|(_, body)| body.as_str()).collect();
+    let vectors = embed(&texts)?;
+    if vectors.len() != missing.len() {
+        return Err(format!(
+            "embedder returned {} vectors for {} chunks",
+            vectors.len(),
+            missing.len()
+        ));
+    }
+    let tx = conn.transaction().map_err(err)?;
+    for ((chunk_id, _), vector) in missing.iter().zip(vectors.iter()) {
+        upsert_vector_row(&tx, chunk_id, vector, now)?;
+    }
+    tx.commit().map_err(err)?;
+    Ok(missing.len())
+}
+
+/// Read the next `batch_size` chunks of
+/// `source_type` (lowest `rowid` first) that still
+/// lack a vector. Read-only; the gateway calls
+/// this under a short lock, embeds without the
+/// lock, then writes with `write_vectors_and_advance`.
+pub fn list_missing_vector_chunks(
+    conn: &Connection,
+    source_type: &str,
+    batch_size: i64,
+) -> Result<Vec<(i64, String, String)>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT c.rowid, c.chunk_id, c.body_text FROM context_chunks AS c
+             WHERE c.source_type = ?1 AND c.deleted = 0
+               AND NOT EXISTS (SELECT 1 FROM context_chunks_vec AS v
+                               WHERE v.chunk_id = c.chunk_id)
+             ORDER BY c.rowid ASC LIMIT ?2",
+        )
+        .map_err(err)?;
+    let rows = stmt
+        .query_map(
+            params![source_type, batch_size],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .map_err(err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(err)?;
+    Ok(rows)
+}
+
+/// Write one batch of vectors (already embedded)
+/// and advance the cursor in one transaction.
+/// `rows` is (chunk_id, embedding) pairs;
+/// `last_rowid` / `last_chunk_id` are the batch's
+/// last chunk (the progress marker). Returns
+/// whether no unvectored chunk remains for the
+/// source afterwards (`done`). An empty `rows`
+/// still advances the state to done (the caller
+/// found nothing missing).
+pub fn write_vectors_and_advance(
+    conn: &mut Connection,
+    source_type: &str,
+    rows: &[(String, Vec<f32>)],
+    last_rowid: i64,
+    last_chunk_id: &str,
+    now: i64,
+) -> Result<bool, String> {
+    let tx = conn.transaction().map_err(err)?;
+    for (chunk_id, vector) in rows {
+        upsert_vector_row(&tx, chunk_id, vector, now)?;
+    }
+    let remaining: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM context_chunks AS c
+             WHERE c.source_type = ?1 AND c.deleted = 0
+               AND NOT EXISTS (SELECT 1 FROM context_chunks_vec AS v
+                               WHERE v.chunk_id = c.chunk_id)",
+            params![source_type],
+            |row| row.get(0),
+        )
+        .map_err(err)?;
+    // An empty batch (nothing was missing) keeps
+    // the previous progress marker instead of
+    // resetting it to zero.
+    let (last_rowid, last_chunk_id) = if rows.is_empty() {
+        match get_vector_backfill_state(&tx, source_type)? {
+            Some(state) => (state.last_rowid, state.last_chunk_id),
+            None => (last_rowid, last_chunk_id.to_string()),
+        }
+    } else {
+        (last_rowid, last_chunk_id.to_string())
+    };
+    advance_vector_backfill_cursor(
+        &tx,
+        source_type,
+        last_rowid,
+        &last_chunk_id,
+        rows.len() as i64,
+        remaining == 0,
+        None,
+        now,
+    )?;
+    tx.commit().map_err(err)?;
+    Ok(remaining == 0)
+}
+
+/// One vector backfill batch: the next `batch_size`
+/// chunks of `source_type` (lowest `rowid` first)
+/// that still lack a vector. Embeds outside the
+/// write transaction, writes the vectors and
+/// advances the cursor in one transaction, and
+/// recomputes `done` (no unvectored chunk left for
+/// the source) before returning. Returns (vectors
+/// written, done). A batch that embeds nothing
+/// because the source is already complete marks it
+/// done and returns (0, true). Convenience wrapper
+/// around `list_missing_vector_chunks` +
+/// `write_vectors_and_advance` for single-threaded
+/// callers (tests); the gateway loop uses the split
+/// form so the SQLite lock is never held across the
+/// model call.
+pub fn embed_missing_chunks_batch(
+    conn: &mut Connection,
+    source_type: &str,
+    batch_size: i64,
+    embed: EmbedFn<'_>,
+    now: i64,
+) -> Result<(usize, bool), String> {
+    let missing = list_missing_vector_chunks(conn, source_type, batch_size)?;
+    if missing.is_empty() {
+        let done = write_vectors_and_advance(conn, source_type, &[], 0, "", now)?;
+        return Ok((0, done));
+    }
+    let texts: Vec<&str> = missing.iter().map(|(_, _, body)| body.as_str()).collect();
+    let vectors = embed(&texts)?;
+    if vectors.len() != missing.len() {
+        return Err(format!(
+            "embedder returned {} vectors for {} chunks",
+            vectors.len(),
+            missing.len()
+        ));
+    }
+    let (last_rowid, last_chunk_id) = missing
+        .last()
+        .map(|(rowid, chunk_id, _)| (*rowid, chunk_id.clone()))
+        .expect("missing is non-empty");
+    let rows: Vec<(String, Vec<f32>)> = missing
+        .into_iter()
+        .zip(vectors)
+        .map(|((_, chunk_id, _), vector)| (chunk_id, vector))
+        .collect();
+    let done = write_vectors_and_advance(conn, source_type, &rows, last_rowid, &last_chunk_id, now)?;
+    Ok((rows.len(), done))
+}
+
+/// How many chunks of one source still lack a
+/// vector (the backfill's `done` check, exposed
+/// for the gateway loop and tests).
+pub fn missing_vector_count(conn: &Connection, source_type: &str) -> Result<i64, String> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM context_chunks AS c
+         WHERE c.source_type = ?1 AND c.deleted = 0
+           AND NOT EXISTS (SELECT 1 FROM context_chunks_vec AS v
+                           WHERE v.chunk_id = c.chunk_id)",
+        params![source_type],
+        |row| row.get(0),
+    )
+    .map_err(err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -674,7 +1448,7 @@ mod tests {
     fn open_test_db() -> Connection {
         let mut conn = Connection::open_in_memory().expect("in-memory db");
         apply_migrations(&mut conn).expect("migrate");
-        assert_eq!(schema_version(&conn).expect("version"), 27);
+        assert_eq!(schema_version(&conn).expect("version"), 28);
         conn
     }
 
@@ -1002,7 +1776,7 @@ mod tests {
             .expect("v25 fixture");
         }
         let mut conn = open_db(&path).expect("reopen");
-        assert_eq!(schema_version(&conn).expect("version"), 27);
+        assert_eq!(schema_version(&conn).expect("version"), 28);
         for table in ["source_payloads", "context_chunks", "context_chunks_fts", "search_backfill_state"] {
             let count = count_table(&conn, table).expect("count");
             assert_eq!(count, 0, "{table} starts empty");
@@ -1017,7 +1791,7 @@ mod tests {
         assert_eq!(subject, "subj");
         // Re-applying migrations changes nothing.
         apply_migrations(&mut conn).expect("reapply");
-        assert_eq!(schema_version(&conn).expect("version again"), 27);
+        assert_eq!(schema_version(&conn).expect("version again"), 28);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1079,7 +1853,7 @@ mod tests {
             .expect("v26 fixture");
         }
         let mut conn = open_db(&path).expect("reopen");
-        assert_eq!(schema_version(&conn).expect("version"), 27);
+        assert_eq!(schema_version(&conn).expect("version"), 28);
         for table in [
             "personal_entities",
             "entity_identifiers",
@@ -1117,7 +1891,363 @@ mod tests {
         assert_eq!(updated, None);
         // Re-applying migrations changes nothing.
         apply_migrations(&mut conn).expect("reapply");
-        assert_eq!(schema_version(&conn).expect("version again"), 27);
+        assert_eq!(schema_version(&conn).expect("version again"), 28);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_v27_to_v28_upgrades_and_keeps_old_rows() {
+        // A v27 database: db_meta says 27, one v26
+        // payload row and its chunk row exist. The
+        // v28 step must create the vector tables and
+        // leave the old rows untouched.
+        let dir = std::env::temp_dir()
+            .join(format!("mock-sqlite-r3-v27-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("gateway.sqlite3");
+        {
+            let conn = Connection::open(&path).expect("open raw");
+            conn.execute_batch(
+                "CREATE TABLE db_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO db_meta VALUES ('db_schema_version', '27'), ('import_done', '0');
+                 CREATE TABLE source_payloads (
+                    source_type TEXT NOT NULL, source_id TEXT NOT NULL,
+                    native_id TEXT NOT NULL, title TEXT NOT NULL,
+                    heading_path TEXT NOT NULL, body_text TEXT NOT NULL,
+                    body_hash TEXT NOT NULL, occurred_at INTEGER NOT NULL,
+                    privacy_scope TEXT NOT NULL DEFAULT 'local',
+                    updated_at INTEGER NOT NULL, sync_seq INTEGER NOT NULL DEFAULT 0,
+                    deleted INTEGER NOT NULL DEFAULT 0,
+                    origin_device_id TEXT NOT NULL,
+                    PRIMARY KEY (source_type, source_id));
+                 INSERT INTO source_payloads VALUES
+                    ('mail', 'mail-1', '42', 'subj', 'subj', 'subj body', 'hash', 1,
+                     'local', 2, 0, 0, 'mac-local');
+                 CREATE TABLE context_chunks (
+                    chunk_id TEXT PRIMARY KEY,
+                    source_type TEXT NOT NULL, source_id TEXT NOT NULL,
+                    native_id TEXT NOT NULL, source_uri TEXT NOT NULL,
+                    title TEXT NOT NULL, heading_path TEXT NOT NULL,
+                    body_text TEXT NOT NULL, tokens_text TEXT NOT NULL,
+                    chunk_index INTEGER NOT NULL, occurred_at INTEGER NOT NULL,
+                    privacy_scope TEXT NOT NULL DEFAULT 'local',
+                    updated_at INTEGER NOT NULL, sync_seq INTEGER NOT NULL DEFAULT 0,
+                    deleted INTEGER NOT NULL DEFAULT 0,
+                    origin_device_id TEXT NOT NULL,
+                    UNIQUE (source_type, source_id, chunk_index));
+                 INSERT INTO context_chunks VALUES
+                    ('chunk-mail-mail-1-0', 'mail', 'mail-1', '42', 'mail://mail-1',
+                     'subj', 'subj', 'subj body', 'subj body', 0, 1,
+                     'local', 2, 0, 0, 'mac-local');",
+            )
+            .expect("v27 fixture");
+        }
+        let mut conn = open_db(&path).expect("reopen");
+        assert_eq!(schema_version(&conn).expect("version"), 28);
+        for table in ["context_chunks_vec", "vector_backfill_state"] {
+            let count = count_table(&conn, table).expect("count");
+            assert_eq!(count, 0, "{table} starts empty");
+        }
+        let payload: String = conn
+            .query_row(
+                "SELECT body_text FROM source_payloads WHERE source_type = 'mail' AND source_id = 'mail-1'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("old payload row");
+        assert_eq!(payload, "subj body");
+        let chunk: String = conn
+            .query_row(
+                "SELECT body_text FROM context_chunks WHERE chunk_id = 'chunk-mail-mail-1-0'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("old chunk row");
+        assert_eq!(chunk, "subj body");
+        // Re-applying migrations changes nothing.
+        apply_migrations(&mut conn).expect("reapply");
+        assert_eq!(schema_version(&conn).expect("version again"), 28);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A 512-dim unit vector from three leading
+    /// components (the rest zeros) — the fusion
+    /// tests pin vectors by hand instead of running
+    /// the model, so the RRF math is testable
+    /// without a model load.
+    fn unit512(x: f32, y: f32, z: f32) -> Vec<f32> {
+        let mut vector = vec![0.0f32; EMBEDDING_DIM];
+        vector[0] = x;
+        vector[1] = y;
+        vector[2] = z;
+        vector
+    }
+
+    /// Spike gate (a): two Top-100 legs + RRF k=60
+    /// over brute-force cosine, on a synthetic
+    /// corpus. All docs share one `occurred_at`
+    /// (== now), so decay is 1.0 and the fused
+    /// score is pure RRF — the expected scores
+    /// below are computed in Python from the leg
+    /// orders, not copied from the code's output:
+    /// FTS leg for "发票" is [A1, C1, D1] (one
+    /// matching term, tf=1 each; bm25 favours the
+    /// shorter doc: 1 < 4 < 5 tokens); vector leg
+    /// (cosine desc, chunk_id asc on ties) is [B1
+    /// 1.0, A1 0.8, C1 0.6, A0, B0, C0, D0, D1
+    /// 0.0]. RRF: A1 = 1/61+1/62, C1 = 1/62+1/63,
+    /// D1 = 1/63+1/68, B1 = 1/61, A0 = 1/64, B0 =
+    /// 1/65, C0 = 1/66, D0 = 1/67.
+    #[test]
+    fn spike_gate_a_two_legs_top100_rrf_k60_brute_force_cosine() {
+        let mut conn = open_test_db();
+        let now = 1_794_600_000_000i64;
+        {
+            let tx = conn.transaction().expect("tx");
+            let mut a = mail_input("mail-1", "发票");
+            a.title = "甲".to_string();
+            a.heading_path = "甲".to_string();
+            a.body_text = join_title_body("甲", "发票");
+            a.occurred_at = now;
+            index_source_payload(&tx, &a, now).expect("index A");
+            let mut b = mail_input("mail-2", "季度复盘发给张总");
+            b.title = "乙".to_string();
+            b.heading_path = "乙".to_string();
+            b.body_text = join_title_body("乙", "季度复盘发给张总");
+            b.occurred_at = now;
+            index_source_payload(&tx, &b, now).expect("index B");
+            let mut c = mail_input("mail-3", "发票和季度复盘");
+            c.title = "丙".to_string();
+            c.heading_path = "丙".to_string();
+            c.body_text = join_title_body("丙", "发票和季度复盘");
+            c.occurred_at = now;
+            index_source_payload(&tx, &c, now).expect("index C");
+            let mut d = mail_input("mail-4", "发票报销流程说明文档");
+            d.title = "丁".to_string();
+            d.heading_path = "丁".to_string();
+            d.body_text = join_title_body("丁", "发票报销流程说明文档");
+            d.occurred_at = now;
+            index_source_payload(&tx, &d, now).expect("index D");
+            tx.commit().expect("commit");
+        }
+        // Vectors written directly (the fusion test
+        // pins the RRF math; the embedder itself is
+        // exercised by spike gate (b), not here).
+        let vectors: [(&str, Vec<f32>); 8] = [
+            ("chunk-mail-mail-1-0", unit512(0.0, 0.0, 1.0)),
+            ("chunk-mail-mail-1-1", unit512(0.8, 0.6, 0.0)),
+            ("chunk-mail-mail-2-0", unit512(0.0, 0.0, 1.0)),
+            ("chunk-mail-mail-2-1", unit512(1.0, 0.0, 0.0)),
+            ("chunk-mail-mail-3-0", unit512(0.0, 0.0, 1.0)),
+            ("chunk-mail-mail-3-1", unit512(0.6, 0.8, 0.0)),
+            ("chunk-mail-mail-4-0", unit512(0.0, 0.0, 1.0)),
+            ("chunk-mail-mail-4-1", unit512(0.0, 0.0, 1.0)),
+        ];
+        {
+            let tx = conn.transaction().expect("tx");
+            for (chunk_id, vector) in &vectors {
+                upsert_vector_row(&tx, chunk_id, vector, now).expect("upsert vector");
+            }
+            tx.commit().expect("commit vectors");
+        }
+        // FTS-only baseline first: [A1, C1, D1] —
+        // B1 has no "发票" token, so the FTS leg
+        // cannot find it.
+        let baseline =
+            search_chunks(&conn, "发票", None, None, None, 10, 0, now).expect("fts baseline");
+        assert_eq!(baseline.len(), 3);
+        assert_eq!(baseline[0].chunk_id, "chunk-mail-mail-1-1");
+        assert_eq!(baseline[1].chunk_id, "chunk-mail-mail-3-1");
+        assert_eq!(baseline[2].chunk_id, "chunk-mail-mail-4-1");
+        let query = unit512(1.0, 0.0, 0.0);
+        // Vector-only: pure cosine order.
+        let vector_only = search_chunks_hybrid(
+            &conn,
+            "发票",
+            None,
+            None,
+            None,
+            10,
+            0,
+            now,
+            SearchMode::VectorOnly,
+            Some(&query),
+        )
+        .expect("vector only");
+        assert_eq!(vector_only[0].chunk_id, "chunk-mail-mail-2-1");
+        assert_eq!(vector_only[1].chunk_id, "chunk-mail-mail-1-1");
+        assert_eq!(vector_only[2].chunk_id, "chunk-mail-mail-3-1");
+        // Hybrid: RRF fused order + exact scores
+        // (Python, exact fractions — see the doc
+        // comment above).
+        let hybrid = search_chunks_hybrid(
+            &conn,
+            "发票",
+            None,
+            None,
+            None,
+            10,
+            0,
+            now,
+            SearchMode::Hybrid,
+            Some(&query),
+        )
+        .expect("hybrid");
+        assert_eq!(hybrid.len(), 8);
+        let ids: Vec<&str> = hybrid.iter().map(|hit| hit.chunk_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "chunk-mail-mail-1-1",
+                "chunk-mail-mail-3-1",
+                "chunk-mail-mail-4-1",
+                "chunk-mail-mail-2-1",
+                "chunk-mail-mail-1-0",
+                "chunk-mail-mail-2-0",
+                "chunk-mail-mail-3-0",
+                "chunk-mail-mail-4-0",
+            ]
+        );
+        let expected = [
+            1.0 / 61.0 + 1.0 / 62.0,
+            1.0 / 62.0 + 1.0 / 63.0,
+            1.0 / 63.0 + 1.0 / 68.0,
+            1.0 / 61.0,
+        ];
+        for (hit, expected) in hybrid.iter().take(4).zip(expected.iter()) {
+            assert!(
+                (hit.score - expected).abs() < 1e-12,
+                "{} score {} vs {expected}",
+                hit.chunk_id,
+                hit.score
+            );
+        }
+        // The vector-only hit B1 (no FTS match) still
+        // ranks above the title chunks — the vector
+        // leg adds recall the FTS leg cannot.
+        assert_eq!(hybrid[3].chunk_id, "chunk-mail-mail-2-1");
+        // No-model degrade: Hybrid without an
+        // embedding is exactly the FTS-only baseline.
+        let degraded = search_chunks_hybrid(
+            &conn, "发票", None, None, None, 10, 0, now, SearchMode::Hybrid, None,
+        )
+        .expect("degraded");
+        assert_eq!(degraded, baseline);
+    }
+
+    /// The stub embedder for the write-path tests:
+    /// every text maps to the same unit vector (the
+    /// values do not matter here — only the row
+    /// bookkeeping does).
+    fn stub_embed(texts: &[&str]) -> Result<Vec<Vec<f32>>, String> {
+        Ok(texts.iter().map(|_| unit512(1.0, 0.0, 0.0)).collect())
+    }
+
+    fn count_vectors(conn: &Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM context_chunks_vec", [], |row| row.get(0))
+            .expect("count vectors")
+    }
+
+    #[test]
+    fn upsert_deletes_vectors_in_the_same_transaction() {
+        let mut conn = open_test_db();
+        {
+            let tx = conn.transaction().expect("tx");
+            index_source_payload(&tx, &mail_input("mail-1", "合同要改期"), 100).expect("index");
+            tx.commit().expect("commit");
+        }
+        // Two chunks (title + body) get vectors.
+        let written =
+            embed_chunks_for_source(&mut conn, "mail", "mail-1", &stub_embed, 200).expect("embed");
+        assert_eq!(written, 2);
+        assert_eq!(count_vectors(&conn), 2);
+        // A second embed is a no-op (idempotent).
+        let again =
+            embed_chunks_for_source(&mut conn, "mail", "mail-1", &stub_embed, 300).expect("embed 2");
+        assert_eq!(again, 0);
+        // Upsert a new body: the old vectors go in
+        // the same tx as the chunk delete.
+        {
+            let tx = conn.transaction().expect("tx");
+            upsert_source_payload(&tx, &mail_input("mail-1", "报价已发出"), 400)
+                .expect("upsert");
+            tx.commit().expect("commit upsert");
+        }
+        assert_eq!(count_vectors(&conn), 0, "old vectors deleted with the old chunks");
+        // The new chunks re-embed after commit.
+        let rewritten =
+            embed_chunks_for_source(&mut conn, "mail", "mail-1", &stub_embed, 500).expect("re-embed");
+        assert_eq!(rewritten, 2);
+        assert_eq!(count_vectors(&conn), 2);
+    }
+
+    #[test]
+    fn rebuild_index_wipes_vectors_and_backfill_rederives_them() {
+        let mut conn = open_test_db();
+        {
+            let tx = conn.transaction().expect("tx");
+            index_source_payload(&tx, &mail_input("mail-1", "合同要改期"), 100).expect("index 1");
+            index_source_payload(&tx, &mail_input("mail-2", "报价已发出"), 100).expect("index 2");
+            tx.commit().expect("commit");
+        }
+        let (written, done) =
+            embed_missing_chunks_batch(&mut conn, "mail", 10, &stub_embed, 200).expect("backfill");
+        assert_eq!((written, done), (4, true));
+        assert_eq!(count_vectors(&conn), 4);
+        let state = get_vector_backfill_state(&conn, "mail").expect("state").expect("row");
+        assert_eq!(state.processed, 4);
+        assert!(state.done);
+        // A second batch finds nothing left.
+        let (written2, done2) =
+            embed_missing_chunks_batch(&mut conn, "mail", 10, &stub_embed, 300).expect("backfill 2");
+        assert_eq!((written2, done2), (0, true));
+        // Rebuild wipes the vector layer in the same
+        // tx as the chunks; the backfill re-derives
+        // it from the new chunks.
+        let (payloads, chunks) = rebuild_index(&mut conn).expect("rebuild");
+        assert_eq!((payloads, chunks), (2, 4));
+        assert_eq!(count_vectors(&conn), 0, "rebuild wipes vectors with the chunks");
+        let (written3, done3) =
+            embed_missing_chunks_batch(&mut conn, "mail", 10, &stub_embed, 400).expect("backfill 3");
+        assert_eq!((written3, done3), (4, true));
+        assert_eq!(count_vectors(&conn), 4);
+        let state = get_vector_backfill_state(&conn, "mail").expect("state 2").expect("row");
+        assert_eq!(state.processed, 8, "processed accumulates across runs");
+        assert!(state.done);
+    }
+
+    #[test]
+    fn embed_chunks_for_source_skips_deleted_chunks() {
+        let mut conn = open_test_db();
+        {
+            let tx = conn.transaction().expect("tx");
+            index_source_payload(&tx, &mail_input("mail-1", "合同要改期"), 100).expect("index");
+            tx.commit().expect("commit");
+        }
+        let written =
+            embed_chunks_for_source(&mut conn, "mail", "mail-1", &stub_embed, 200).expect("embed");
+        assert_eq!(written, 2);
+        // Tombstone one chunk and drop its vector:
+        // the backfill must not resurrect it.
+        conn.execute(
+            "UPDATE context_chunks SET deleted = 1 WHERE chunk_id = 'chunk-mail-mail-1-1'",
+            [],
+        )
+        .expect("tombstone");
+        conn.execute(
+            "DELETE FROM context_chunks_vec WHERE chunk_id = 'chunk-mail-mail-1-1'",
+            [],
+        )
+        .expect("drop vector");
+        let written2 =
+            embed_chunks_for_source(&mut conn, "mail", "mail-1", &stub_embed, 300).expect("embed 2");
+        assert_eq!(written2, 0, "deleted chunks are never embedded");
+        assert_eq!(count_vectors(&conn), 1);
+        assert_eq!(
+            missing_vector_count(&conn, "mail").expect("missing"),
+            0,
+            "the deleted chunk does not count as missing"
+        );
     }
 }

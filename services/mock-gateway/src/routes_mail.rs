@@ -237,8 +237,13 @@ pub(crate) async fn email_sync(State(state): State<AppState>) -> impl IntoRespon
         &state.origin_device_id,
         owner_email.as_deref(),
     ) {
-        Ok(result) => Json(serde_json::to_value(result).unwrap_or(serde_json::Value::Null))
-            .into_response(),
+        Ok(result) => {
+            // R3: new chunks may lack vectors — wake
+            // the vector backfill (no-op while one is
+            // running, no-op without a loaded model).
+            crate::vector_backfill::spawn_vector_backfill(&state);
+            Json(serde_json::to_value(result).unwrap_or(serde_json::Value::Null)).into_response()
+        }
         Err(detail) => {
             eprintln!("warning: mail sync failed ({detail})");
             sqlite_error_response()

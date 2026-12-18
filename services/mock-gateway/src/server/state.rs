@@ -74,6 +74,28 @@ pub struct AppState {
     /// `search_backfill_state` cursor table, so a
     /// restart re-spawns the loop and resumes.
     pub(crate) search_backfill_running: Arc<Mutex<bool>>,
+    /// R3: the loaded local embedder, when the model
+    /// is cached (Q-R3-02 (a)). `None` until the
+    /// background load at startup succeeds — and
+    /// forever when the model is not pre-placed, in
+    /// which case search stays FTS-only and the
+    /// vector backfill reports `model_unavailable`
+    /// instead of downloading. The `Arc` is cloned
+    /// out under the lock, so embedding never holds
+    /// the AppState mutex.
+    pub(crate) embedder: Arc<Mutex<Option<Arc<crate::sqlite_store::Embedder>>>>,
+    /// R3: the vector backfill loop is running (same
+    /// shape as `search_backfill_running`; the
+    /// durable resume state is the
+    /// `vector_backfill_state` table).
+    pub(crate) vector_backfill_running: Arc<Mutex<bool>>,
+    /// R3: the vector backfill loop is paused
+    /// (Q-R3-07 (a) — the manual equivalent of
+    /// battery-mode throttling). Set by `POST
+    /// /api/search/vector-backfill/pause`; the loop
+    /// sleeps while set and resumes where it left
+    /// off. In-memory only (a restart resumes).
+    pub(crate) vector_backfill_paused: Arc<Mutex<bool>>,
     /// P0-E: the recovery scan failed. The migrated-domain
     /// surface is fail-closed (sqlite_broken is also set) and
     /// the production binary refuses to start (see main.rs).
@@ -617,6 +639,9 @@ impl AppState {
             current_worker_session: Arc::new(Mutex::new(None)),
             recovery_scanned: Arc::new(Mutex::new(false)),
             search_backfill_running: Arc::new(Mutex::new(false)),
+            embedder: Arc::new(Mutex::new(None)),
+            vector_backfill_running: Arc::new(Mutex::new(false)),
+            vector_backfill_paused: Arc::new(Mutex::new(false)),
             recovery_failed: Arc::new(Mutex::new(false)),
             origin_device_id: "mac-local".to_string(),
             executor_step_claims: Arc::new(Mutex::new(std::collections::HashSet::new())),

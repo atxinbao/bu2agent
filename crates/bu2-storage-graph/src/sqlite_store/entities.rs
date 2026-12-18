@@ -1354,7 +1354,7 @@ mod tests {
     fn open_test_db() -> Connection {
         let mut conn = Connection::open_in_memory().expect("in-memory db");
         apply_migrations(&mut conn).expect("migrate");
-        assert_eq!(schema_version(&conn).expect("version"), 27);
+        assert_eq!(schema_version(&conn).expect("version"), 28);
         conn
     }
 

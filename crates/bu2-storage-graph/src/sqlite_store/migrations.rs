@@ -9,7 +9,7 @@ pub(crate) fn err(e: rusqlite::Error) -> String {
 
 /// Open (creating parent directories) and migrate a database
 /// file. Idempotent: re-opening an already-migrated file is a
-/// no-op, and the schema version ends at 27 either way.
+/// no-op, and the schema version ends at 28 either way.
 pub fn open_db(path: &Path) -> Result<Connection, String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -413,12 +413,27 @@ pub fn apply_migrations(conn: &mut Connection) -> Result<(), String> {
         )
         .map_err(err)?;
     }
+    // R3 v28 step: the vector layer for hybrid search
+    // (context_chunks_vec + vector_backfill_state).
+    // One transaction, v5–v27 style; the tables
+    // start empty — rows arrive only from the chunk
+    // write paths (which embed new chunks) and the
+    // vector backfill runner.
+    if version < 28 {
+        tx.execute_batch(SCHEMA_V28).map_err(err)?;
+        tx.execute(
+            "INSERT INTO db_meta (key, value) VALUES ('db_schema_version', '28')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [],
+        )
+        .map_err(err)?;
+    }
     // R2 additive column: databases migrated before R2
     // have no calendar_events.updated_ms. Nullable
     // INTEGER backfill, idempotent, schema version
-    // stays 27 (column backfill, not a v28
-    // migration — the mail_messages.deleted /
-    // updated_ms precedent). Old rows read NULL,
+    // stays 28 (column backfill, not a version step
+    // — the mail_messages.deleted / updated_ms
+    // precedent). Old rows read NULL,
     // which the row reader treats as updated_ms = 0
     // (never rescheduled — the pre-R2 sync never
     // diffed, so no reschedule was ever recorded).

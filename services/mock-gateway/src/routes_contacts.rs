@@ -148,6 +148,10 @@ pub(crate) async fn contacts_sync(State(state): State<AppState>) -> impl IntoRes
         &state.origin_device_id,
     ) {
         Ok(result) => {
+            // R3: new chunks may lack vectors — wake
+            // the vector backfill (no-op while one is
+            // running, no-op without a loaded model).
+            crate::vector_backfill::spawn_vector_backfill(&state);
             Json(serde_json::to_value(result).unwrap_or(serde_json::Value::Null)).into_response()
         }
         Err(detail) => {

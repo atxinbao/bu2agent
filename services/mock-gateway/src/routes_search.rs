@@ -51,15 +51,22 @@ fn backfill_states_json(
     )
 }
 
-/// GET /api/search — cross-source full-text search
-/// (Q-R1-05). Params: `q` (required), `limit` /
-/// `offset` (paging, limit clamps 1..=200, default
-/// 50), `source` (one of mail / notes / contacts /
-/// calendar), `from_ms` / `to_ms` (occurred_at
-/// window). Results are chunks ordered by bm25 x
-/// time decay (half-life 180 days), each traceable
-/// to its source row (`source_id` / `native_id` /
-/// `deep_link`) with an original-text snippet.
+/// GET /api/search — cross-source hybrid search
+/// (R1 FTS + R3 vector, Q-R3-03 (a)). Params: `q`
+/// (required), `limit` / `offset` (paging, limit
+/// clamps 1..=200, default 50), `source` (one of
+/// mail / notes / contacts / calendar), `from_ms`
+/// / `to_ms` (occurred_at window). Results are
+/// chunks ordered by the RRF fused score (FTS
+/// Top-100 + vector Top-100, k=60, x 180-day
+/// half-life decay, `chunk_id` tiebreaker), each
+/// traceable to its source row (`source_id` /
+/// `native_id` / `deep_link`) with an
+/// original-text snippet. `score` is the fused
+/// score (higher is better). Without a loaded
+/// model the search degrades to FTS-only (same
+/// envelope, bm25 x decay scores) — never an
+/// error.
 pub(crate) async fn search(
     State(state): State<AppState>,
     Query(params): Query<SearchQueryParams>,
@@ -92,8 +99,30 @@ pub(crate) async fn search(
     }
     let limit = clamp_limit(params.limit);
     let now = crate::sqlite_store::now_ms() as i64;
+    // The query embedding is computed outside the
+    // SQLite lock (candle, ~13ms warm — holding the
+    // lock across it would stall writers). No
+    // loaded model means no embedding, and the
+    // hybrid call below degrades to FTS-only; a
+    // failed embedding logs and degrades the same
+    // way (the search never fails for a missing
+    // model).
+    let query_embedding = state
+        .embedder
+        .lock()
+        .expect("embedder lock")
+        .as_ref()
+        .map(|embedder| embedder.embed_one(&query));
+    let query_embedding = match query_embedding {
+        Some(Ok(vector)) => Some(vector),
+        Some(Err(detail)) => {
+            eprintln!("warning: query embedding failed ({detail}); falling back to FTS-only");
+            None
+        }
+        None => None,
+    };
     let conn = sqlite.lock().expect("sqlite lock");
-    match crate::sqlite_store::search_chunks(
+    match crate::sqlite_store::search_chunks_hybrid(
         &conn,
         &query,
         params.source.as_deref(),
@@ -102,6 +131,8 @@ pub(crate) async fn search(
         limit,
         offset,
         now,
+        crate::sqlite_store::SearchMode::Hybrid,
+        query_embedding.as_deref(),
     ) {
         Ok(hits) => {
             let results: Vec<serde_json::Value> = hits
@@ -187,6 +218,138 @@ pub(crate) async fn search_backfill(State(state): State<AppState>) -> impl IntoR
     Json(serde_json::json!({
         "status": "started",
         "sources": backfill_states_json(&states),
+    }))
+    .into_response()
+}
+
+/// POST /api/search/vector-backfill — the manual
+/// vector backfill trigger (R3 §4). Starts the
+/// background vector backfill loop when one is not
+/// already running and unvectored chunks remain;
+/// otherwise reports the current progress.
+/// Without a loaded model reports
+/// `model_unavailable` — never triggers a
+/// download. The loop itself lives in
+/// `vector_backfill` and shares its batch code
+/// with the startup-triggered run.
+pub(crate) async fn search_vector_backfill(State(state): State<AppState>) -> impl IntoResponse {
+    if state.sqlite_is_broken() {
+        return sqlite_error_response();
+    }
+    let Some(sqlite) = &state.sqlite else {
+        return sqlite_not_configured();
+    };
+    if state.sqlite_mode() != StateBackend::Sqlite {
+        return sqlite_not_configured();
+    }
+    let states = match crate::vector_backfill::read_vector_backfill_states(&state) {
+        Ok(states) => states,
+        Err(detail) => {
+            eprintln!("warning: vector backfill state read failed ({detail})");
+            return sqlite_error_response();
+        }
+    };
+    // Done is computed from the actual missing
+    // counts, not the stored flags (a sync after
+    // the loop finished can add unvectored chunks
+    // to a source whose state row still says done).
+    let complete = {
+        let conn = sqlite.lock().expect("sqlite lock");
+        match crate::vector_backfill::vector_backfill_complete(&conn) {
+            Ok(complete) => complete,
+            Err(detail) => {
+                eprintln!("warning: vector backfill completeness check failed ({detail})");
+                return sqlite_error_response();
+            }
+        }
+    };
+    if complete {
+        return Json(serde_json::json!({
+            "status": "done",
+            "sources": crate::vector_backfill::vector_backfill_states_json(&states),
+        }))
+        .into_response();
+    }
+    if state.embedder.lock().expect("embedder lock").is_none() {
+        return Json(serde_json::json!({
+            "status": "model_unavailable",
+            "sources": crate::vector_backfill::vector_backfill_states_json(&states),
+        }))
+        .into_response();
+    }
+    if *state
+        .vector_backfill_paused
+        .lock()
+        .expect("pause lock")
+    {
+        return Json(serde_json::json!({
+            "status": "paused",
+            "sources": crate::vector_backfill::vector_backfill_states_json(&states),
+        }))
+        .into_response();
+    }
+    if *state
+        .vector_backfill_running
+        .lock()
+        .expect("backfill lock")
+    {
+        return Json(serde_json::json!({
+            "status": "running",
+            "sources": crate::vector_backfill::vector_backfill_states_json(&states),
+        }))
+        .into_response();
+    }
+    crate::vector_backfill::spawn_vector_backfill(&state);
+    Json(serde_json::json!({
+        "status": "started",
+        "sources": crate::vector_backfill::vector_backfill_states_json(&states),
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VectorBackfillPauseRequest {
+    pub paused: bool,
+}
+
+/// POST /api/search/vector-backfill/pause — pause
+/// or resume the background vector backfill
+/// (Q-R3-07 (a): the manual equivalent of
+/// battery-mode throttling). `{"paused": true}`
+/// pauses the loop at the next batch boundary;
+/// `{"paused": false}` resumes it (spawning the
+/// loop when it is not running and work remains).
+/// The pause is in-memory only; a restart resumes.
+pub(crate) async fn search_vector_backfill_pause(
+    State(state): State<AppState>,
+    Json(body): Json<VectorBackfillPauseRequest>,
+) -> impl IntoResponse {
+    if state.sqlite_is_broken() {
+        return sqlite_error_response();
+    }
+    if state.sqlite.is_none() {
+        return sqlite_not_configured();
+    }
+    if state.sqlite_mode() != StateBackend::Sqlite {
+        return sqlite_not_configured();
+    }
+    *state
+        .vector_backfill_paused
+        .lock()
+        .expect("pause lock") = body.paused;
+    if !body.paused {
+        crate::vector_backfill::spawn_vector_backfill(&state);
+    }
+    let states = match crate::vector_backfill::read_vector_backfill_states(&state) {
+        Ok(states) => states,
+        Err(detail) => {
+            eprintln!("warning: vector backfill state read failed ({detail})");
+            return sqlite_error_response();
+        }
+    };
+    Json(serde_json::json!({
+        "status": if body.paused { "paused" } else { "resumed" },
+        "sources": crate::vector_backfill::vector_backfill_states_json(&states),
     }))
     .into_response()
 }

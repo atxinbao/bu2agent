@@ -98,6 +98,7 @@ pub use bu2_connectors::device_backend;
 pub mod routes_search;
 pub mod routes_entities;
 pub mod search_backfill;
+pub mod vector_backfill;
 
 // EventKit backend: macOS only. Other platforms compile without
 // it; the gateway keeps the Fake backend there.
@@ -157,7 +158,7 @@ pub fn start_stream(stream_id: &str, turn_id: &str, text: &str) -> Vec<Subscript
 /// (never a real tool). `None` means the tool is unknown.
 pub fn tool_requires_approval(name: &str) -> Option<bool> {
     match name {
-        "fs.list" | "fs.read" | "echo" | "notes.list" | "mail.list" | "email.threads" | "email.message" | "imessage.threads" | "contacts.search" | "location.current" | "code.search" | "git.read" | "worker.wait" => Some(false),
+        "fs.list" | "fs.read" | "echo" | "notes.list" | "mail.list" | "email.threads" | "email.message" | "imessage.threads" | "contacts.search" | "location.current" | "code.search" | "git.read" | "worker.wait" | "context.search" | "memory.read" => Some(false),
         "fs.write" | "fs.delete" | "fs.rename" | "fs.mkdir" | "fs.export" | "notes.create" | "notes.append" | "notes.delete" | "mail.send" | "mail.delete" | "calendar.create" | "imessage.send" | "contacts.create" | "contacts.update" | "contacts.delete" | "reminders.set_completed" | "worker.run" | "mail-owner.challenge-create" | "mail-owner.challenge-verify" | "mailbox.create" => Some(true),
         _ => None,
     }
@@ -361,6 +362,12 @@ mod tests {
         assert_eq!(tool_requires_approval("calendar.create"), Some(true));
         assert_eq!(tool_requires_approval("reminders.set_completed"), Some(true));
         assert_eq!(tool_requires_approval("email.threads"), Some(false));
+        // R3 (§8 small gap): the two read-only loop
+        // tools were missing (None = unknown) —
+        // context.search and memory.read need no
+        // approval (read-only, no Effect).
+        assert_eq!(tool_requires_approval("context.search"), Some(false));
+        assert_eq!(tool_requires_approval("memory.read"), Some(false));
         // MCL-1: the threads list is a read, no approval.
         assert_eq!(tool_requires_approval("imessage.threads"), Some(false));
         // MCL-2: the contacts search is a read, no approval.

@@ -19,3 +19,7 @@ jieba-rs = { workspace = true }
 # R2: uuid v4 for TEXT UUID primary keys
 # (personal_entities / bitemporal_edges).
 uuid = { workspace = true }
+# R3: fastembed candle + candle-core for the local
+# embedder (sqlite_store::embedder).
+fastembed = { workspace = true }
+candle-core = { workspace = true }

@@ -288,7 +288,7 @@ pub(crate) fn seed_sources_from(
 /// — the only tools an entry point can invoke today.
 /// Local definition (no runtime evidence behind the
 /// choice beyond the whitelist itself); keep in sync with
-/// `loop_engine::normalize` (same 15 names, same order).
+/// `loop_engine::normalize` (same 16 names, same order).
 const MANDATE_TOOLS: &[&str] = &[
     "fs.list",
     "fs.read",

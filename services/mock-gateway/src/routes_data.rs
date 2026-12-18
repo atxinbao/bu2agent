@@ -898,7 +898,15 @@ pub(crate) async fn calendar_events_create(
                 Ok(row) => {
                     drop(conn);
                     match ledger_entry_finish(&state, &effect.effect_id, LedgerOutcome::Succeeded) {
-                        Ok(_) => created_row_response(&row, false),
+                        Ok(_) => {
+                            // R3: the new event's chunks
+                            // lack vectors — wake the
+                            // vector backfill (no-op
+                            // while one is running, no-op
+                            // without a loaded model).
+                            crate::vector_backfill::spawn_vector_backfill(&state);
+                            created_row_response(&row, false)
+                        }
                         Err(_) => {
                             eprintln!(
                                 "warning: calendar create effect finish failed for {}",
@@ -1093,8 +1101,13 @@ pub(crate) async fn calendar_sync(State(state): State<AppState>) -> impl IntoRes
         crate::calendar_store::CALENDAR_SOURCE_ID,
         &state.origin_device_id,
     ) {
-        Ok(result) => Json(serde_json::to_value(result).unwrap_or(serde_json::Value::Null))
-            .into_response(),
+        Ok(result) => {
+            // R3: new chunks may lack vectors — wake
+            // the vector backfill (no-op while one is
+            // running, no-op without a loaded model).
+            crate::vector_backfill::spawn_vector_backfill(&state);
+            Json(serde_json::to_value(result).unwrap_or(serde_json::Value::Null)).into_response()
+        }
         Err(detail) => {
             eprintln!("warning: calendar sync failed ({detail})");
             sqlite_error_response()

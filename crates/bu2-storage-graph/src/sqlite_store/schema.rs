@@ -2,7 +2,7 @@
 //! (zero behavior change; pure file move).
 
 
-pub const DB_SCHEMA_VERSION: i64 = 27;
+pub const DB_SCHEMA_VERSION: i64 = 28;
 
 /// Backend mode for the migrated domains. `Jsonl` is the
 /// pre-P0-D behaviour (SQLite absent or the emergency diagnostic
@@ -1061,6 +1061,54 @@ CREATE TABLE IF NOT EXISTS bitemporal_edges (
 CREATE INDEX IF NOT EXISTS idx_bitemporal_edges_subject ON bitemporal_edges (subject_id, valid_at);
 CREATE INDEX IF NOT EXISTS idx_bitemporal_edges_type ON bitemporal_edges (edge_type, valid_at);
 CREATE INDEX IF NOT EXISTS idx_bitemporal_edges_object ON bitemporal_edges (object_id, valid_at);
+";
+
+/// R3 v28 step: the vector layer for hybrid search
+/// (`context_chunks_vec` + `vector_backfill_state`).
+///
+/// `context_chunks_vec` is a plain table (no vec0
+/// virtual table — the v1 sqlite-vec route is dead,
+/// see the R3 brief): one row per chunk, the
+/// embedding a 512-dim f32 little-endian BLOB
+/// (2,048 B/row) from `bge-small-zh-v1.5`
+/// (Q-R3-01 (a)). `chunk_id` is the deterministic
+/// chunk id, one-to-one with
+/// `context_chunks.chunk_id`; the vector layer is
+/// derived and discardable (a rebuild re-derives it
+/// from the chunks), so deleting a vector row when
+/// its chunk is deleted or rewritten is derived-layer
+/// maintenance, not a fact delete — it rides the
+/// same transaction as the chunk write. The body
+/// text itself is stored exactly once
+/// (`source_payloads` is the fact source).
+///
+/// `vector_backfill_state` is the vector backfill
+/// cursor, shaped like `search_backfill_state`
+/// (`source_type` PK, `last_rowid`,
+/// `last_chunk_id`, `processed`, `done`,
+/// `last_error`, `updated_ms`), plus the R6 sync
+/// reservations the draft's correction 4 requires
+/// on new tables: `updated_at` / `sync_seq`, a
+/// `deleted` tombstone, and `privacy_scope`.
+pub(crate) const SCHEMA_V28: &str = "
+CREATE TABLE IF NOT EXISTS context_chunks_vec (
+    chunk_id TEXT PRIMARY KEY,
+    embedding BLOB NOT NULL,
+    updated_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS vector_backfill_state (
+    source_type TEXT PRIMARY KEY,
+    last_rowid INTEGER NOT NULL DEFAULT 0,
+    last_chunk_id TEXT NOT NULL DEFAULT '',
+    processed INTEGER NOT NULL DEFAULT 0,
+    done INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    updated_ms INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    sync_seq INTEGER NOT NULL DEFAULT 0,
+    deleted INTEGER NOT NULL DEFAULT 0,
+    privacy_scope TEXT NOT NULL DEFAULT 'local'
+);
 ";
 
 /// MCL-4 v17 step: `sent_imessages` fact table.

@@ -74,6 +74,12 @@ async fn main() {
         // done). The manual POST /api/search/backfill
         // trigger remains available either way.
         mock_gateway::search_backfill::spawn_search_backfill(&state);
+        // R3: load the embedding model in the
+        // background (never blocks startup) and start
+        // the vector backfill once it is in. A
+        // missing model only logs a warning — the
+        // gateway stays FTS-only.
+        mock_gateway::vector_backfill::spawn_embedder_load(&state);
         mock_gateway::server::serve(listener, state).await
     };
     // Graceful stop (Ctrl-C): remove the lock, but only

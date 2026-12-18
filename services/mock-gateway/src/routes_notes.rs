@@ -219,8 +219,13 @@ pub(crate) async fn notes_sync(
         &folder,
         &state.origin_device_id,
     ) {
-        Ok(result) => Json(serde_json::to_value(result).unwrap_or(serde_json::Value::Null))
-            .into_response(),
+        Ok(result) => {
+            // R3: new chunks may lack vectors — wake
+            // the vector backfill (no-op while one is
+            // running, no-op without a loaded model).
+            crate::vector_backfill::spawn_vector_backfill(&state);
+            Json(serde_json::to_value(result).unwrap_or(serde_json::Value::Null)).into_response()
+        }
         Err(detail) => {
             eprintln!("warning: notes sync failed ({detail})");
             sqlite_error_response()
@@ -618,7 +623,15 @@ pub(crate) async fn notes_api_create(
                 Ok(row) => {
                     drop(conn);
                     match ledger_entry_finish(&state, &effect.effect_id, LedgerOutcome::Succeeded) {
-                        Ok(_) => note_row_response(&row, false),
+                        Ok(_) => {
+                            // R3: the new note's chunks
+                            // lack vectors — wake the
+                            // vector backfill (no-op
+                            // while one is running, no-op
+                            // without a loaded model).
+                            crate::vector_backfill::spawn_vector_backfill(&state);
+                            note_row_response(&row, false)
+                        }
                         Err(_) => {
                             eprintln!(
                                 "warning: notes create effect finish failed for {}",
@@ -1106,7 +1119,16 @@ pub(crate) async fn notes_api_append(
                 Ok(Some(updated)) => {
                     drop(conn);
                     match ledger_entry_finish(&state, &effect.effect_id, LedgerOutcome::Succeeded) {
-                        Ok(_) => note_row_response(&updated, false),
+                        Ok(_) => {
+                            // R3: the append rewrote the
+                            // note's chunks and dropped
+                            // their vectors — wake the
+                            // vector backfill (no-op
+                            // while one is running, no-op
+                            // without a loaded model).
+                            crate::vector_backfill::spawn_vector_backfill(&state);
+                            note_row_response(&updated, false)
+                        }
                         Err(_) => {
                             eprintln!(
                                 "warning: notes append effect finish failed for {}",

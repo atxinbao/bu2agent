@@ -36,3 +36,31 @@ jieba-rs = "0.12"
 # features: v4 needs only getrandom, which is
 # already in the lockfile transitively.
 uuid = { version = "1", features = ["v4"] }
+# R3: fastembed candle for local embeddings
+# (Q-R3-01 / Q-R3-02 (a)). default-features =
+# false so the ONNX/ort backend never enters the
+# build; bert-text is the candle backend. NOTE:
+# bert-text hard-wires fastembed's `hf-hub`
+# feature (dep:hf-hub + hf-hub?/ureq), and
+# `BertTextEmbedding::from_hf` is the only public
+# constructor — there is no cache-only entry
+# point, so hf-hub (and its ureq client) cannot
+# be switched off. That is fine here: a cache hit
+# makes zero network requests, and the model ships
+# with the app package (Q-R3-02 (a)), never
+# downloaded at runtime. `hf-hub-rustls-tls` is
+# NOT listed: it only enables hf-hub's
+# `rustls-tls` feature, which touches reqwest —
+# a dependency nothing enables for hf-hub — so it
+# is inert in this tree (verified by removing it:
+# the build and the `cargo tree -i ring` chain
+# are unchanged). The TLS actually in the tree
+# is `ring`, selected by ureq's `rustls` feature,
+# and `ring` was already in the baseline lock
+# (via reqwest) — R3 adds no new C-compiling
+# crate to the default-target tree (see
+# `hidden_files/r3-verification.md`).
+fastembed = { version = "8.0.0", default-features = false, features = ["bert-text"] }
+# R3: candle-core for the Device / DType the
+# embedder passes to BertTextEmbedding::from_hf.
+candle-core = "0.11"
