@@ -18,8 +18,9 @@
 //! copy, the gateway binary aborts at load with `dyld: Library
 //! not loaded: @rpath/libswift_Concurrency.dylib` (CI #199 shell
 //! job could not start the gateway; macOS cargo test died in a
-//! later target). An identical copy lives in bu2-connectors for
-//! its own test binary. Keep the two copies in sync.
+//! later target). Identical copies live in bu2-connectors for
+//! its own test binary and in crates/bu2-mcp for its own binaries
+//! and test binaries. Keep the three copies in sync.
 //!
 //! The path is queried, never hardcoded: the toolchain location
 //! differs between machines (Xcode vs Command Line Tools, and

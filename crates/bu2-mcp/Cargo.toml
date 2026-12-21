@@ -29,3 +29,10 @@ rusqlite = { workspace = true }
 bu2-storage-graph = { path = "../bu2-storage-graph" }
 bu2-agent-runtime = { path = "../bu2-agent-runtime" }
 bu2-connectors = { path = "../bu2-connectors" }
+
+[build-dependencies]
+# The macOS Swift-rpath build script (build.rs) parses `swiftc
+# -print-target-info` with serde_json, like bu2-connectors and
+# mock-gateway. CI #205: without it the read_tools test binary
+# aborts at load on macOS (dyld: libswift_Concurrency.dylib).
+serde_json = { workspace = true }

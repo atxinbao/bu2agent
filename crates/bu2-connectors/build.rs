@@ -20,9 +20,9 @@
 //! downstream crates (verified by experiment: a dependency's
 //! build-script rpath never reaches the dependent's binary or
 //! test binary, with or without `links`). So an identical copy
-//! of this script must also live in services/mock-gateway, whose
-//! own binary and test binaries link the Swift bridge through
-//! this crate. Keep the two copies in sync.
+//! of this script must also live in services/mock-gateway and in
+//! crates/bu2-mcp, whose own binaries and test binaries link the
+//! Swift bridge through this crate. Keep the three copies in sync.
 //!
 //! The path is queried, never hardcoded: the toolchain location
 //! differs between machines (Xcode vs Command Line Tools, and
