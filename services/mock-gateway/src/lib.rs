@@ -97,8 +97,10 @@ pub use bu2_connectors::device_store;
 pub use bu2_connectors::device_backend;
 pub mod routes_search;
 pub mod routes_entities;
+pub mod routes_commitments;
 pub mod search_backfill;
 pub mod vector_backfill;
+pub mod first_boot;
 
 // EventKit backend: macOS only. Other platforms compile without
 // it; the gateway keeps the Fake backend there.

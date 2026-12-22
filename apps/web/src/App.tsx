@@ -1,4 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useEffect, useRef, useState } from "react";
 import {
   GatewayChatClient,
@@ -170,6 +172,12 @@ import {
   type SettingsData,
 } from "./domain/settings_client";
 import { SettingsView } from "./views/SettingsView";
+import { SearchClient, type SearchGateway } from "./domain/search_client";
+import { CommitmentsClient, type CommitmentsGateway } from "./domain/commitments_client";
+import { McpClient, type McpGateway } from "./domain/mcp_client";
+import { EntitiesClient, type EntitiesGateway } from "./domain/entities_client";
+import { HomeView, type SpotlightQuery } from "./views/HomeView";
+import { SpotlightView } from "./views/SpotlightView";
 
 // Browser-preview fallback: plain HTTP to the Mock Gateway.
 // In a Tauri window the invoke clients below replace them, so
@@ -237,16 +245,29 @@ interface Clients {
   assignments: AssignmentsGateway;
   evidence: EvidenceGateway;
   engineering: EngineeringGateway;
+  // R4: HTTP-only clients (no Tauri invoke commands
+  // exist for these routes yet — see the notes in
+  // search_client.ts etc.). Used in both transports.
+  search: SearchGateway;
+  commitments: CommitmentsGateway;
+  mcp: McpGateway;
+  entities: EntitiesGateway;
 }
 
 type Tab = "workbench" | "files" | "agent" | "connectors" | "tasks" | "goals" | "sources" | "memories" | "devices" | "reminders" | "loops" | "timers" | "peers" | "spaces" | "feed" | "mail" | "messages" | "contacts" | "location" | "calendar" | "notes" | "engineering" | "patches" | "settings";
 
-// Visible navigation: the workbench (sessions) is the only
-// chat entry and the default view (R1, 2026-10-28). The legacy
-// Chat tab was removed 2026-12-02; its code is gone. The /chat/*
-// gateway interface stays: /chat/subscribe and /chat/stream-events
-// back the sessions UI, and /chat/stream/* backs TasksView draft
-// generation through the same ChatGateway.
+// Visible navigation (R4, Q-R4-07(a)): the home page
+// (war-room stream + global search) is the default
+// landing page and carries no tab bar. The 24 tabs
+// below, in this exact order, live one level down in
+// the Engine Console — folded, not deleted. The
+// workbench (sessions) is the console's default tab
+// and the only chat entry (R1, 2026-10-28). The
+// legacy Chat tab was removed 2026-12-02; its code
+// is gone. The /chat/* gateway interface stays:
+// /chat/subscribe and /chat/stream-events back the
+// sessions UI, and /chat/stream/* backs TasksView
+// draft generation through the same ChatGateway.
 const TABS: { id: Tab; label: string }[] = [
   { id: "workbench", label: "工作台" },
   { id: "files", label: "Files" },
@@ -276,6 +297,17 @@ const TABS: { id: Tab; label: string }[] = [
 
 export function App() {
   const [tab, setTab] = useState<Tab>("workbench");
+  // R4: home is the default landing page; the 24
+  // tabs live in the console one level down.
+  const [screen, setScreen] = useState<"home" | "console">("home");
+  // R4: a query handed over from the spotlight
+  // window (via the `spotlight-query` event). Each
+  // new nonce re-runs the HomeView search.
+  const [spotlightQuery, setSpotlightQuery] = useState<SpotlightQuery | null>(null);
+  // R4: true only inside the shell's `spotlight`
+  // window, which renders the slim search box
+  // instead of the main app.
+  const [isSpotlight, setIsSpotlight] = useState(false);
   const [gatewayOk, setGatewayOk] = useState<boolean | null>(null);
   const [gatewayStatus, setGatewayStatus] = useState<GatewayStatus | null>(null);
   const [isInvoke, setIsInvoke] = useState(false);
@@ -353,6 +385,10 @@ export function App() {
           assignments: new InvokeAssignmentsClient(),
           evidence: new InvokeEvidenceClient(),
           engineering: new InvokeEngineeringClient(),
+          search: new SearchClient(MOCK_BASE_URL),
+          commitments: new CommitmentsClient(MOCK_BASE_URL),
+          mcp: new McpClient(MOCK_BASE_URL),
+          entities: new EntitiesClient(MOCK_BASE_URL),
         };
         transportName = "invoke (Rust client)";
       } catch {
@@ -398,6 +434,10 @@ export function App() {
           assignments: new AssignmentsClient(MOCK_BASE_URL),
           evidence: new EvidenceClient(MOCK_BASE_URL),
           engineering: new EngineeringClient(MOCK_BASE_URL),
+          search: new SearchClient(MOCK_BASE_URL),
+          commitments: new CommitmentsClient(MOCK_BASE_URL),
+          mcp: new McpClient(MOCK_BASE_URL),
+          entities: new EntitiesClient(MOCK_BASE_URL),
         };
         transportName = "http (browser preview)";
       }
@@ -428,6 +468,51 @@ export function App() {
       cancelled = true;
     };
   }, []);
+
+  // R4: spotlight window detection. The shell's
+  // `spotlight` window renders the slim search box
+  // instead of the main app. In browser preview
+  // (or an old shell) getCurrentWindow throws and
+  // this stays the main window.
+  useEffect(() => {
+    try {
+      if (getCurrentWindow().label === "spotlight") {
+        setIsSpotlight(true);
+      }
+    } catch {
+      // Not a Tauri window: main window.
+    }
+  }, []);
+
+  // R4: in the main window, listen for the query
+  // the spotlight window submits. The shell shows
+  // the main window and emits `spotlight-query`
+  // with {"query": "..."}; here we land on Home
+  // and run that query in the search box.
+  useEffect(() => {
+    if (!isInvoke || isSpotlight) {
+      return;
+    }
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    listen<{ query: string }>("spotlight-query", (event) => {
+      setSpotlightQuery({ query: event.payload.query, nonce: Date.now() });
+      setScreen("home");
+    })
+      .then((fn) => {
+        if (!cancelled) {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {
+        // No event bridge (browser preview): the
+        // spotlight handoff simply does not apply.
+      });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [isInvoke, isSpotlight]);
 
   // HTTP 预览没有 status 命令，沿用 health 复查：启动检查失败
   // 可能只是网关尚未就绪，不能让 unreachable 一直保留。仅失败
@@ -526,6 +611,16 @@ export function App() {
     }
   }
 
+  // R4: the spotlight window is only the slim
+  // search box — no header, no tabs, no home.
+  if (isSpotlight) {
+    return (
+      <div className="app">
+        <SpotlightView />
+      </div>
+    );
+  }
+
   return (
     <div className="app">
       <header className="app-header">
@@ -556,6 +651,36 @@ export function App() {
           <span>transport: {transport ?? "…"}</span>
         </div>
       </header>
+      {screen === "home" &&
+        (clients === null ? (
+          <p className="empty">Choosing transport…</p>
+        ) : (
+          <HomeView
+            search={clients.search}
+            calendar={clients.calendar}
+            commitments={clients.commitments}
+            mcp={clients.mcp}
+            approvals={clients.approvals}
+            inbox={clients.inbox}
+            tasks={clients.tasks}
+            devices={clients.devices}
+            entities={clients.entities}
+            spotlightQuery={spotlightQuery}
+            onNavigate={(target) => {
+              setTab(target);
+              setScreen("console");
+            }}
+            onOpenConsole={() => setScreen("console")}
+          />
+        ))}
+      {screen === "console" && (
+        <>
+          <div className="console-bar">
+            <button type="button" onClick={() => setScreen("home")}>
+              ← 首页
+            </button>
+            <span>引擎控制台</span>
+          </div>
       <nav className="tabs">
         {TABS.map((entry) => (
           <button
@@ -755,6 +880,8 @@ export function App() {
           gatewayStatus={gatewayStatus}
           onSettingsChanged={() => void refreshSettings()}
         />
+      )}
+        </>
       )}
     </div>
   );

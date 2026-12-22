@@ -983,6 +983,112 @@ pub fn list_valid_edges_for_entity(
     Ok(rows)
 }
 
+/// R4 radar list (Q-R4-04 (a)): `promised_to_send`
+/// edges by `status` (`candidate` = the queue the
+/// card confirms one by one; `confirmed` = the
+/// radar). `overdue_only` keeps only rows whose
+/// `due_ms` is set and already passed — a confirmed
+/// edge without `due_ms` never enters the radar.
+/// Dated rows first (most overdue first), undated
+/// rows last, `edge_id` as the tiebreaker. Only
+/// currently-valid edges (same predicate as the
+/// per-entity list). `limit` / `offset` page; the
+/// caller clamps them.
+pub fn list_commitment_edges(
+    conn: &Connection,
+    status: &str,
+    overdue_only: bool,
+    limit: i64,
+    offset: i64,
+    now: i64,
+) -> Result<Vec<EdgeRow>, String> {
+    // NOTE: the validity predicate is inlined (not
+    // `valid_edge_predicate()`) because the shared
+    // helper uses anonymous `?` placeholders and this
+    // query needs explicit numbers (?1..?7) for the
+    // overdue flag and the paging bounds.
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {EDGE_COLS} FROM bitemporal_edges
+             WHERE edge_type = 'promised_to_send' AND status = ?1
+               AND valid_at <= ?4 AND (invalid_at IS NULL OR invalid_at > ?5)
+               AND expired_at IS NULL
+               AND (?2 = 0 OR (due_ms IS NOT NULL AND due_ms < ?3))
+             ORDER BY (due_ms IS NULL), due_ms ASC, edge_id ASC
+             LIMIT ?6 OFFSET ?7",
+        ))
+        .map_err(err_detail)?;
+    let rows = stmt
+        .query_map(
+            params![status, overdue_only as i64, now, now, now, limit, offset],
+            edge_from_row,
+        )
+        .map_err(err_detail)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(err_detail)?;
+    Ok(rows)
+}
+
+/// One edge by id (any status, any validity — the
+/// confirm flow decides what to do with it).
+pub fn get_edge_by_id(
+    conn: &Connection,
+    edge_id: &str,
+) -> Result<Option<EdgeRow>, String> {
+    conn.query_row(
+        &format!("SELECT {EDGE_COLS} FROM bitemporal_edges WHERE edge_id = ?1"),
+        params![edge_id],
+        edge_from_row,
+    )
+    .optional()
+    .map_err(err_detail)
+}
+
+/// One entity row by id (light: no identifiers,
+/// links or edges — the radar list only needs the
+/// display name).
+pub fn get_entity(
+    conn: &Connection,
+    entity_id: &str,
+) -> Result<Option<EntityRow>, String> {
+    conn.query_row(
+        "SELECT entity_id, display_name, organization, job_title,
+                created_at, updated_at, deleted
+         FROM personal_entities WHERE entity_id = ?1",
+        params![entity_id],
+        entity_from_row,
+    )
+    .optional()
+    .map_err(err_detail)
+}
+
+/// R4 confirm dispatch (Q-R4-03 (a)): flip a
+/// `candidate` edge to `confirmed` and bind the
+/// Effect that authorized it. Only a `candidate`
+/// row flips — `false` when the row is missing or
+/// already decided, so the caller can treat a
+/// closed failure as a hard error instead of a
+/// silent no-op. Runs inside the caller's
+/// transaction (the confirm flow commits the flip
+/// together with the Effect's terminal transition,
+/// so the two never part).
+pub fn confirm_edge_tx(
+    tx: &Transaction<'_>,
+    edge_id: &str,
+    effect_id: &str,
+    now: i64,
+) -> Result<bool, String> {
+    let changed = tx
+        .execute(
+            "UPDATE bitemporal_edges
+             SET status = 'confirmed', effect_id = ?2, updated_at = ?3
+             WHERE edge_id = ?1 AND status = 'candidate'",
+            params![edge_id, effect_id, now],
+        )
+        .map_err(err_detail)?;
+    Ok(changed == 1)
+}
+
 /// One entity's full detail: identifiers, links,
 /// and currently valid edges.
 pub struct EntityDetail {

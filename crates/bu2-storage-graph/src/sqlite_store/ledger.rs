@@ -519,7 +519,20 @@ pub(crate) fn upsert_execution_tx(
     Ok(())
 }
 
-pub(crate) fn upsert_effect_tx(
+/// Upsert one Effect row inside the caller's
+/// transaction, appending the `effect.transitioned`
+/// event (and the `failed` / `unknown` Inbox rows
+/// when the status asks for them). Public — not
+/// just `pub(crate)` — because the gateway's R4
+/// confirm flow commits the approval consume, the
+/// Effect walk and the edge flip in ONE transaction
+/// (see `routes_commitments.rs`): the `pub`
+/// single-row wrappers below each open their own
+/// transaction, which would split that commit. The
+/// `pub` `supersede_approval_tx` next to it is the
+/// precedent for a transaction-level helper being
+/// public.
+pub fn upsert_effect_tx(
     tx: &rusqlite::Transaction<'_>,
     record: &EffectFileRecord,
 ) -> Result<(), String> {
@@ -682,7 +695,11 @@ struct OldApprovalHead {
     supersedes_version: Option<i64>,
 }
 
-pub(crate) fn upsert_approval_tx(
+/// Upsert one approval row inside the caller's
+/// transaction (same reason as `upsert_effect_tx`
+/// above: the R4 confirm flow needs both writes in
+/// its own transaction).
+pub fn upsert_approval_tx(
     tx: &rusqlite::Transaction<'_>,
     record: &ApprovalFileRecord,
 ) -> Result<(), String> {

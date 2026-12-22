@@ -272,3 +272,30 @@ body {
 .workbench-center { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .workbench-preview { width: 280px; flex-shrink: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
 .pending-badge { color: #b3261e; font-weight: 600; }
+
+/* R4 首页：全局搜索框 + 三卡 + 今日战情流。 */
+.home { display: flex; flex-direction: column; gap: 16px; flex: 1; min-height: 0; overflow-y: auto; }
+.search-box input[type="search"] { width: 100%; padding: 10px 12px; font-size: 15px; border: 1px solid #ccc; border-radius: 8px; }
+.search-results { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.search-result { padding: 10px 12px; border: 1px solid #e5e5e5; border-radius: 8px; background: #fff; }
+.search-result-title { font-weight: 600; }
+.search-result-snippet { color: #444; margin-top: 4px; overflow-wrap: anywhere; }
+.search-result-meta { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 4px; font-size: 12px; color: #666; }
+.home-cards { display: flex; flex-direction: column; gap: 12px; }
+.home-card { padding: 12px; border: 1px solid #e5e5e5; border-radius: 8px; background: #fff; }
+.home-card h2 { margin: 0 0 8px; font-size: 16px; }
+.home-card h3 { margin: 12px 0 6px; font-size: 14px; }
+.card-title { font-weight: 600; }
+.commitment-row { margin: 8px 0; overflow-wrap: anywhere; }
+.home-stream { display: flex; flex-direction: column; gap: 12px; }
+.home-stream h2 { margin: 0; font-size: 16px; }
+.stream-section { padding: 12px; border: 1px solid #e5e5e5; border-radius: 8px; background: #fff; }
+.stream-section h3 { margin: 0 0 6px; font-size: 14px; }
+
+/* R4 引擎控制台：首页之下的二级导航。 */
+.console-bar { display: flex; gap: 12px; align-items: center; }
+.console-bar span { font-weight: 600; }
+
+/* R4 悬浮窗：只有精简搜索框。 */
+.spotlight { display: flex; flex-direction: column; gap: 8px; padding: 8px; }
+.spotlight input[type="search"] { width: 100%; padding: 10px 12px; font-size: 15px; border: 1px solid #ccc; border-radius: 8px; }

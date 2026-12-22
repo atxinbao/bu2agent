@@ -131,6 +131,13 @@ pub fn app(state: AppState) -> Router {
         .route("/api/entities", get(crate::routes_entities::entities_list))
         .route("/api/entities/backfill", post(crate::routes_entities::entities_backfill))
         .route("/api/entities/{entity_id}", get(crate::routes_entities::entity_get))
+        // R4: the missed-commitment radar + the
+        // per-item confirm flow + the MCP activity
+        // summary (brief §3/§5). Three routes:
+        // 290 -> 293.
+        .route("/api/commitments", get(crate::routes_commitments::commitments_list))
+        .route("/api/commitments/{edge_id}/confirm", post(crate::routes_commitments::commitment_confirm))
+        .route("/api/mcp/summary", get(crate::routes_commitments::mcp_summary))
         // D1-6b-4: Notes read + write (SQLite v13).
         // Sync / list / get are the readers; create /
         // append / delete are the digest-bound writes.

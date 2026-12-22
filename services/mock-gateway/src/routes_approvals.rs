@@ -1062,6 +1062,53 @@ pub(crate) async fn approval_decide(
         return bad_request("decision must be approved, rejected or edited");
     }
     let mut approvals = state.approvals.lock().expect("approval lock");
+    // R4 (Q-R4-03 (a)): approvals created at runtime in
+    // SQLite — the R4 confirm flow, the R5 MCP write gate
+    // — are not in this map until a restart (the map
+    // loads from JSONL at startup, and SQLite rows are
+    // only folded in at import). Without this fallback,
+    // deciding a just-created approval 404s ("unknown
+    // tool_call_id") and the confirm flow can never
+    // complete without a gateway restart — the R5
+    // "pre-restart decide 404" gap, reproduced there.
+    // In SQLite mode, load the row and fold it into
+    // the map, so the guards below run on it exactly
+    // as they do on a map record. The lock order here
+    // (approvals, then SQLite) is the same order
+    // `persist_approval` already uses below, so no new
+    // deadlock. In JSONL / shadow mode there is no
+    // SQLite row to load, so the 404 stands.
+    if !approvals.contains_key(&req.tool_call_id)
+        && state.sqlite_mode() == StateBackend::Sqlite
+        && !state.sqlite_is_broken()
+    {
+        if let Some(sqlite) = &state.sqlite {
+            let conn = sqlite.lock().expect("sqlite lock");
+            if let Ok(Some(row)) = sqlite_store::get_approval(&conn, &req.tool_call_id) {
+                if let Some(row_status) =
+                    crate::server::parse_approval_status(&row.status)
+                {
+                    approvals.insert(
+                        row.tool_call_id.clone(),
+                        ApprovalState {
+                            tool: row.tool.clone(),
+                            status: row_status,
+                            binding: row.binding.clone(),
+                            consumed: row.consumed,
+                            operation_digest: row.operation_digest.clone(),
+                            action_binding: row.action_binding.clone(),
+                            effect_binding: row.effect_binding.clone(),
+                            message: row.message.clone(),
+                            command: row.command.clone(),
+                            consumed_by_worker_session_id: row
+                                .consumed_by_worker_session_id
+                                .clone(),
+                        },
+                    );
+                }
+            }
+        }
+    }
     let Some(record) = approvals.get_mut(&req.tool_call_id) else {
         return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "unknown tool_call_id" }))).into_response();
     };

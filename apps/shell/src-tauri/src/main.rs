@@ -16,8 +16,10 @@ mod gateway_endpoint;
 mod gateway_home;
 mod gateway_lifecycle;
 mod location_shell;
+mod model_bundle;
 mod settings_commands;
 mod settings_store;
+mod spotlight;
 mod tool_commands;
 mod loop_commands;
 
@@ -64,7 +66,27 @@ fn main() {
             }
         }))
         .plugin(tauri_plugin_shell::init())
-        .plugin(tauri_plugin_dialog::init());
+        .plugin(tauri_plugin_dialog::init())
+        // R4 global shortcut (Option+Space, §12 Q-R-06):
+        // `Alt` is the Option key on macOS. The string form
+        // parses via global-hotkey 0.8 (`"ALT"` modifier,
+        // `"SPACE"` key — verified against the crate source).
+        // NOTE: `with_shortcut` registers at plugin setup and
+        // a registration failure (another app already holds
+        // Option+Space) propagates out of plugin setup, so it
+        // can fail app startup — window validation must check
+        // the real-machine behaviour (see report).
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_shortcut("Alt+Space")
+                .unwrap()
+                .with_handler(|app, _shortcut, event| {
+                    if event.state == tauri_plugin_global_shortcut::ShortcutState::Pressed {
+                        spotlight::toggle_spotlight(app);
+                    }
+                })
+                .build(),
+        );
     #[cfg(test)]
     let builder = tauri::Builder::default();
     let app = builder
@@ -72,6 +94,9 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             ping,
             app_info,
+            spotlight::show_spotlight,
+            spotlight::hide_spotlight,
+            spotlight::spotlight_submit,
             gateway_commands::gateway_health,
             gateway_commands::gateway_history,
             gateway_commands::gateway_stream_start,
@@ -367,7 +392,14 @@ fn main() {
         ])
         .setup(|_app| {
             #[cfg(not(test))]
-            gateway_lifecycle::setup(_app.handle());
+            {
+                // R4 Q-R4-08(a): copy the bundled model into the
+                // cache first, so the gateway started below finds
+                // it on first run. Never blocks startup.
+                model_bundle::ensure_model_bundle(_app.handle());
+                spotlight::register_spotlight_window(_app.handle());
+                gateway_lifecycle::setup(_app.handle());
+            }
             Ok(())
         })
         .build(tauri::generate_context!())

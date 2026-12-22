@@ -664,6 +664,31 @@ pub const RRF_K: f64 = 60.0;
 /// brief's recommended 100).
 pub const HYBRID_TOP_N: i64 = 100;
 
+/// R4 Q-R4-01(a) as amended 2026-12-22 (spike 1a
+/// falsified the RRF threshold: the se04 rescue and
+/// invented-word vector junk both score RRF 0.0164 =
+/// 1/61, so no RRF threshold can separate them): the
+/// vector leg only admits candidates whose cosine to
+/// the query is at least this floor. Spike 1a measured
+/// a clean gap (0.441, 0.573) — pure invented-word top
+/// cosine max 0.441, se04 rescue 0.573, real-query
+/// target min 0.659 — and 0.50 sits inside it.
+/// Small-corpus calibration: robustness at 100k scale
+/// is unverified (R4 residual).
+pub const MIN_VECTOR_COSINE: f32 = 0.50;
+
+// R4 Q-R4-01(a) as amended 2026-12-22 (option (A)):
+// there is deliberately NO bm25 floor. FTS5 bm25 is
+// corpus-relative — on a 2-doc corpus a real match
+// scores -bm25 = 0.000001 (idf = ln(1) = 0), so any
+// fixed absolute floor filters out every real match
+// on a small corpus (the bm25 floor 1.0 was falsified
+// exactly this way and removed). The invented-word
+// gate is the vector-leg cosine floor above (plus the
+// fact that a no-token-overlap invented word has no
+// FTS rows at all); the bm25 floor contributed
+// nothing to it.
+
 /// Which legs run in a hybrid search. The eval's
 /// FTS-only / vector-only对照走 this parameter,
 /// never HTTP (§5) — `GET /api/search` is always
@@ -751,7 +776,8 @@ fn fts_leg_top_n(
         .prepare(
             "SELECT c.chunk_id, c.source_type, c.source_id, c.native_id,
                     c.title, c.body_text, c.occurred_at,
-                    highlight(context_chunks_fts, 0, char(1), char(2)) AS marked
+                    highlight(context_chunks_fts, 0, char(1), char(2)) AS marked,
+                    bm25(context_chunks_fts) AS rank
              FROM context_chunks_fts
              JOIN context_chunks AS c ON c.rowid = context_chunks_fts.rowid
              WHERE context_chunks_fts MATCH ?1
@@ -767,22 +793,28 @@ fn fts_leg_top_n(
         .query_map(
             params![match_expr, source, from_ms, to_ms, top_n],
             |row| {
-                Ok(HybridCandidate {
-                    chunk_id: row.get(0)?,
-                    source_type: row.get(1)?,
-                    source_id: row.get(2)?,
-                    native_id: row.get(3)?,
-                    title: row.get(4)?,
-                    body_text: row.get(5)?,
-                    occurred_at: row.get(6)?,
-                    marked: Some(row.get(7)?),
-                })
+                Ok((
+                    HybridCandidate {
+                        chunk_id: row.get(0)?,
+                        source_type: row.get(1)?,
+                        source_id: row.get(2)?,
+                        native_id: row.get(3)?,
+                        title: row.get(4)?,
+                        body_text: row.get(5)?,
+                        occurred_at: row.get(6)?,
+                        marked: Some(row.get(7)?),
+                    },
+                    row.get::<_, f64>(8)?,
+                ))
             },
         )
         .map_err(err)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(err)?;
-    Ok(rows)
+    Ok(rows
+        .into_iter()
+        .map(|(candidate, _)| candidate)
+        .collect())
 }
 
 /// The vector leg: read every stored vector for the
@@ -840,6 +872,14 @@ fn vector_leg_top_n(
         .filter_map(|(candidate, blob)| {
             let embedding = embedding_from_blob(&blob)?;
             let score = cosine_similarity(query_embedding, &embedding);
+            // R4 Q-R4-01(a) as amended: the cosine floor
+            // (see MIN_VECTOR_COSINE) — a below-floor
+            // candidate never reaches fusion, so
+            // invented-word vector junk scores nothing
+            // instead of a single-leg RRF 1/61.
+            if score < MIN_VECTOR_COSINE {
+                return None;
+            }
             Some((score, candidate))
         })
         .collect();
@@ -1995,10 +2035,11 @@ mod tests {
     /// matching term, tf=1 each; bm25 favours the
     /// shorter doc: 1 < 4 < 5 tokens); vector leg
     /// (cosine desc, chunk_id asc on ties) is [B1
-    /// 1.0, A1 0.8, C1 0.6, A0, B0, C0, D0, D1
-    /// 0.0]. RRF: A1 = 1/61+1/62, C1 = 1/62+1/63,
-    /// D1 = 1/63+1/68, B1 = 1/61, A0 = 1/64, B0 =
-    /// 1/65, C0 = 1/66, D0 = 1/67.
+    /// 1.0, A1 0.8, C1 0.6] — the 0.0-cosine chunks
+    /// (A0, B0, C0, D0, D1) never reach fusion: the
+    /// R4 cosine floor 0.50 filters them in
+    /// `vector_leg_top_n`. RRF: A1 = 1/61+1/62,
+    /// C1 = 1/62+1/63, B1 = 1/61, D1 = 1/63.
     #[test]
     fn spike_gate_a_two_legs_top100_rrf_k60_brute_force_cosine() {
         let mut conn = open_test_db();
@@ -2075,6 +2116,10 @@ mod tests {
             Some(&query),
         )
         .expect("vector only");
+        // R4 cosine floor: only the three chunks with
+        // cosine >= 0.50 reach the leg (the 0.0-cosine
+        // title chunks and D1 are filtered out).
+        assert_eq!(vector_only.len(), 3);
         assert_eq!(vector_only[0].chunk_id, "chunk-mail-mail-2-1");
         assert_eq!(vector_only[1].chunk_id, "chunk-mail-mail-1-1");
         assert_eq!(vector_only[2].chunk_id, "chunk-mail-mail-3-1");
@@ -2094,26 +2139,22 @@ mod tests {
             Some(&query),
         )
         .expect("hybrid");
-        assert_eq!(hybrid.len(), 8);
+        assert_eq!(hybrid.len(), 4);
         let ids: Vec<&str> = hybrid.iter().map(|hit| hit.chunk_id.as_str()).collect();
         assert_eq!(
             ids,
             vec![
                 "chunk-mail-mail-1-1",
                 "chunk-mail-mail-3-1",
-                "chunk-mail-mail-4-1",
                 "chunk-mail-mail-2-1",
-                "chunk-mail-mail-1-0",
-                "chunk-mail-mail-2-0",
-                "chunk-mail-mail-3-0",
-                "chunk-mail-mail-4-0",
+                "chunk-mail-mail-4-1",
             ]
         );
         let expected = [
             1.0 / 61.0 + 1.0 / 62.0,
             1.0 / 62.0 + 1.0 / 63.0,
-            1.0 / 63.0 + 1.0 / 68.0,
             1.0 / 61.0,
+            1.0 / 63.0,
         ];
         for (hit, expected) in hybrid.iter().take(4).zip(expected.iter()) {
             assert!(
@@ -2124,9 +2165,12 @@ mod tests {
             );
         }
         // The vector-only hit B1 (no FTS match) still
-        // ranks above the title chunks — the vector
-        // leg adds recall the FTS leg cannot.
-        assert_eq!(hybrid[3].chunk_id, "chunk-mail-mail-2-1");
+        // ranks above the FTS-only hit D1 — the vector
+        // leg adds recall the FTS leg cannot. (Pre-floor
+        // this asserted B1 above the title chunks; the
+        // title chunks now never reach fusion — their
+        // cosine 0.0 is below the R4 floor.)
+        assert_eq!(hybrid[2].chunk_id, "chunk-mail-mail-2-1");
         // No-model degrade: Hybrid without an
         // embedding is exactly the FTS-only baseline.
         let degraded = search_chunks_hybrid(
