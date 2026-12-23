@@ -108,9 +108,9 @@ pub(crate) fn contacts_error_response(error: &ContactsError, what: &str) -> Resp
             StatusCode::BAD_GATEWAY,
             "Contacts is not running".to_string(),
         ),
-        ContactsError::Timeout => (
+        ContactsError::Timeout(phase) => (
             StatusCode::BAD_GATEWAY,
-            "contacts read timed out".to_string(),
+            format!("contacts read timed out (phase: {phase})"),
         ),
     };
     (
@@ -350,7 +350,7 @@ fn write_execution_error(
     effect_id: &str,
 ) -> (Response, LedgerOutcome) {
     let (status, error, outcome) = match err {
-        ContactsError::Timeout => (
+        ContactsError::Timeout(_) => (
             StatusCode::BAD_GATEWAY,
             format!("contacts {what} timed out"),
             LedgerOutcome::Unknown,
@@ -666,7 +666,7 @@ pub(crate) async fn contacts_create(
         tokio::task::spawn_blocking(move || source.create_contact(&create_content)).await;
     let outcome = match create_result {
         Ok(result) => result,
-        Err(_) => Err(ContactsError::Timeout),
+        Err(_) => Err(ContactsError::Timeout("create")),
     };
     let policy_version = current_policy_version_id(&state).unwrap_or_default();
     match outcome {
@@ -944,7 +944,7 @@ pub(crate) async fn contacts_update(
                     .into_response();
             }
             Ok(Err(err)) => return contacts_error_response(&err, "update"),
-            Err(_) => return contacts_error_response(&ContactsError::Timeout, "update"),
+            Err(_) => return contacts_error_response(&ContactsError::Timeout("update"), "update"),
         }
     }
     // 7. Reuse-or-plan (E2-A V1). The scope is the
@@ -1076,7 +1076,7 @@ pub(crate) async fn contacts_update(
             .await;
     let outcome = match update_result {
         Ok(result) => result,
-        Err(_) => Err(ContactsError::Timeout),
+        Err(_) => Err(ContactsError::Timeout("update")),
     };
     let policy_version = current_policy_version_id(&state).unwrap_or_default();
     match outcome {
@@ -1409,7 +1409,7 @@ pub(crate) async fn contacts_delete(
         tokio::task::spawn_blocking(move || source.delete_contact(&delete_native)).await;
     let outcome = match delete_result {
         Ok(result) => result,
-        Err(_) => Err(ContactsError::Timeout),
+        Err(_) => Err(ContactsError::Timeout("delete")),
     };
     let policy_version = current_policy_version_id(&state).unwrap_or_default();
     match outcome {

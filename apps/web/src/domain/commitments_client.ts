@@ -16,10 +16,12 @@
 // as 409 (`edge_not_candidate`), an unknown edge
 // as 404.
 //
-// NOTE (R4, transport): same as SearchClient —
-// there is no Tauri `commitments_*` invoke command
-// in the shell yet, so this HTTP client is used in
-// both transports until the shell adds one.
+// NOTE (R4 W1 fix, transport): the shell now has
+// Tauri `commitments_list` / `commitments_confirm`
+// invoke commands (InvokeCommitmentsClient, backed by
+// the Rust CommitmentsClient), so the packaged app
+// uses the invoke transport and this HTTP client is
+// only the browser-preview fallback.
 
 export interface CommitmentEdge {
   edgeId: string;

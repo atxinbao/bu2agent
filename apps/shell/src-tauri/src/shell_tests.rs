@@ -765,3 +765,166 @@ fn session_workflow_invoke_roundtrip() {
     assert!(!invoke("session_list", json!({})).as_array().unwrap().iter().any(|s| s["session_id"] == *id));
     invoke("session_delete", json!({"session_id":b["session_id"]}));
 }
+
+/// R4 W1 fix, Q-W1-04 (a): the five war-room invoke
+/// commands route to the attached gateway endpoint
+/// (the fake server here) — search, commitments list +
+/// confirm (pending), MCP summary, entities list — and
+/// a refused confirm surfaces the
+/// `commitments_error:<status>:<code>:<approval_id>`
+/// marker string instead of a generic failure.
+#[test]
+fn r4_w1_war_room_invoke_roundtrip() {
+    use crate::tool_commands::*;
+    use serde_json::{json, Value};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    let search_envelope = json!({
+        "query": "hello world",
+        "results": [{"source_type": "mail", "source_id": "mail-1", "native_id": "1",
+            "title": "t", "snippet": "s", "score": 0.5, "deep_link": "", "occurred_at": 7}],
+        "count": 1, "limit": 50, "offset": 0,
+    });
+    let commitments_envelope = json!({
+        "edges": [{"edge_id": "edge-1", "edge_type": "promised_to_send",
+            "subject_kind": "person", "subject_id": "p1", "subject_display": "Dan",
+            "object_kind": "person", "object_id": "p2", "object_display": "Me",
+            "due_ms": null, "snippet": null, "source_type": "mail", "source_id": "mail-1",
+            "rule_id": null, "created_at": 7}],
+        "count": 1, "limit": 50, "offset": 0,
+    });
+    let confirm_pending = json!({"status": "pending", "approval_id": "approval-1", "effect_id": null, "edge_id": "edge-1", "replayed": false});
+    let mcp_summary = json!({"reads_24h": 6, "writes_24h": 5, "last_write_status": "completed", "last_write_at": 42});
+    let entities_envelope = json!({
+        "entities": [{"entity_id": "e1", "display_name": "Dan", "organization": null,
+            "job_title": null, "created_at": 1, "updated_at": 2, "deleted": false,
+            "identifiers": [], "link_count": 0, "valid_edge_count": 0}],
+        "count": 1, "limit": 50, "offset": 0,
+    });
+    let confirm_rejected = json!({"error": "approval_rejected", "approval_id": "approval-1", "edge_id": "edge-2"});
+    // (method, path, expected body, status, response)
+    let expectations: Vec<(&str, &str, Value, u16, Value)> = vec![
+        ("GET", "/api/search?q=hello%20world&limit=50", Value::Null, 200, search_envelope.clone()),
+        ("GET", "/api/commitments?status=candidate", Value::Null, 200, commitments_envelope.clone()),
+        ("POST", "/api/commitments/edge-1/confirm", Value::Null, 200, confirm_pending.clone()),
+        ("GET", "/api/mcp/summary", Value::Null, 200, mcp_summary.clone()),
+        ("GET", "/api/entities?q=dan", Value::Null, 200, entities_envelope.clone()),
+        ("POST", "/api/commitments/edge-2/confirm", Value::Null, 409, confirm_rejected.clone()),
+    ];
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        for (method, path, expected, status, response) in expectations {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            let mut bytes = Vec::new();
+            let (header_end, len) = loop {
+                let mut chunk = [0; 1024];
+                let n = socket.read(&mut chunk).unwrap();
+                assert!(n > 0);
+                bytes.extend_from_slice(&chunk[..n]);
+                if let Some(i) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&bytes[..i]);
+                    assert!(headers.starts_with(&format!("{method} {path} HTTP/1.1")));
+                    let len = headers
+                        .lines()
+                        .find_map(|s| s.strip_prefix("Content-Length: "))
+                        .unwrap_or("0")
+                        .parse::<usize>()
+                        .unwrap();
+                    break (i + 4, len);
+                }
+            };
+            while bytes.len() < header_end + len {
+                let mut chunk = [0; 1024];
+                let n = socket.read(&mut chunk).unwrap();
+                assert!(n > 0);
+                bytes.extend_from_slice(&chunk[..n]);
+            }
+            let body: Value = if len == 0 {
+                Value::Null
+            } else {
+                serde_json::from_slice(&bytes[header_end..header_end + len]).unwrap()
+            };
+            assert_eq!(body, expected);
+            let body = response.to_string();
+            let reason = if status == 200 { "OK" } else { "Conflict" };
+            write!(
+                socket,
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        }
+    });
+    crate::gateway_endpoint::set_base_url(&base_url);
+    let app = tauri::test::mock_builder()
+        .invoke_handler(tauri::generate_handler![
+            search_query,
+            commitments_list,
+            commitments_confirm,
+            mcp_summary,
+            entities_list
+        ])
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        .unwrap();
+    let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
+    let invoke = |cmd: &str, body: Value| {
+        tauri::test::get_ipc_response(
+            &webview,
+            tauri::webview::InvokeRequest {
+                cmd: cmd.into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: "tauri://localhost".parse().unwrap(),
+                body: tauri::ipc::InvokeBody::Json(body),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.into(),
+            },
+        )
+        .unwrap_or_else(|e| panic!("{cmd}: {e:?}"))
+        .deserialize::<Value>()
+        .unwrap()
+    };
+    let error = |cmd: &str, body: Value| {
+        tauri::test::get_ipc_response(
+            &webview,
+            tauri::webview::InvokeRequest {
+                cmd: cmd.into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: "tauri://localhost".parse().unwrap(),
+                body: tauri::ipc::InvokeBody::Json(body),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.into(),
+            },
+        )
+        .unwrap_err()
+        .to_string()
+    };
+    assert_eq!(
+        invoke("search_query", json!({"q": "hello world", "limit": 50, "offset": null, "source": null, "from_ms": null, "to_ms": null})),
+        search_envelope
+    );
+    assert_eq!(
+        invoke("commitments_list", json!({"status": "candidate", "overdue": null, "limit": null, "offset": null})),
+        commitments_envelope
+    );
+    assert_eq!(
+        invoke("commitments_confirm", json!({"edge_id": "edge-1"})),
+        confirm_pending
+    );
+    assert_eq!(invoke("mcp_summary", json!({})), mcp_summary);
+    assert_eq!(
+        invoke("entities_list", json!({"q": "dan", "limit": null, "offset": null})),
+        entities_envelope
+    );
+    assert!(
+        error("commitments_confirm", json!({"edge_id": "edge-2"}))
+            .contains("commitments_error:409:approval_rejected:approval-1"),
+        "a refused confirm must surface the marker string"
+    );
+    server.join().unwrap();
+    crate::gateway_endpoint::reset_base_url();
+}

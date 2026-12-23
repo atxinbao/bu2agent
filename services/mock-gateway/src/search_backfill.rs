@@ -456,6 +456,15 @@ fn backfill_contacts_batch(
             .map_err(|e| e.to_string())?;
         rows
     };
+    // R4 W1 fix, Q-W1-06 (a): nothing missing means
+    // no reason to dump the whole address book — the
+    // caller flips the source to done when its own
+    // missing_count is 0, so returning (0, 0) here is
+    // safe and skips the (potentially timing-out) dump
+    // entirely.
+    if missing.is_empty() {
+        return Ok((0, 0));
+    }
     let by_native: HashMap<String, crate::contacts_source::ContactView> =
         match state.contacts_source.contacts(usize::MAX, 0) {
             Ok(contacts) => contacts

@@ -9,10 +9,11 @@
 // camelCase, so the mapping lives here, not in the
 // view.
 //
-// NOTE (R4, transport): same as SearchClient —
-// there is no Tauri `mcp_summary` invoke command
-// in the shell yet, so this HTTP client is used in
-// both transports until the shell adds one.
+// NOTE (R4 W1 fix, transport): the shell now has a
+// Tauri `mcp_summary` invoke command
+// (InvokeMcpClient, backed by the Rust McpClient), so
+// the packaged app uses the invoke transport and this
+// HTTP client is only the browser-preview fallback.
 
 export interface McpSummary {
   reads24h: number;

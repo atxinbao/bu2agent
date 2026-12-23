@@ -7,7 +7,7 @@
 //!
 //! D1-6b-1 adds the one write: `MailSource::send`
 //! (plain-text, no attachments), gated by the same
-//! `mail_running` pgrep check and the same 30 s
+//! `mail_running` pgrep check and the same 120 s
 //! `run_script` cap. "Sent" means Mail.app accepted the
 //! message, never that it was delivered (Q-D1-6b-06);
 //! the send script form is best-effort and window
@@ -66,10 +66,13 @@
 //! window re-validation checks the returned dates and
 //! flips the range if it is wrong. Messages outside the
 //! window read as 404. Each `osascript` invocation is
-//! capped at 30 seconds by the gateway (the AppleScript
+//! capped at 120 seconds by the gateway (the AppleScript
 //! `with timeout` values bound single Apple events, not
-//! a whole loop, so they cannot bound a call); expiry is
-//! `Upstream` (502), never a hang.
+//! a whole loop, so they cannot bound a call — every
+//! script's own `with timeout` is 120 seconds, matching
+//! the cap, so a slow call surfaces as the gateway's
+//! clean `Timeout`, never as an AppleScript -1712);
+//! expiry is `Timeout` (502), never a hang.
 
 use std::collections::HashMap;
 
@@ -192,12 +195,19 @@ pub struct AttachmentData {
 /// 403, `Upstream` -> 502. Error strings are generic on
 /// purpose: automation stderr can contain local paths.
 /// `NotRunning` (Mail.app is not running) and `Timeout`
-/// (the script was killed at the gateway's 30 s cap) are
+/// (the script was killed at the gateway's 120 s cap) are
 /// separate variants because the D1-6b-1 send route must
 /// tell them apart: a timeout leaves the send ambiguous
 /// (Effect unknown), while "not running" is a definite
 /// gateway-side failure (Effect failed). Both still map
 /// to 502 on the read paths.
+///
+/// `Timeout` carries the phase of the call that timed
+/// out (R4 W1 fix, Q-W1-03): one of `dump`,
+/// `find_meta`, `body`, `attachments`, `mailbox`,
+/// `send`, `delete` — the same string in the gateway
+/// log (`{e:?}`) and in the API error body (`phase`),
+/// so a timeout never needs guessing again.
 #[derive(Debug, Clone)]
 pub enum MailError {
     NotFound(&'static str),
@@ -205,7 +215,7 @@ pub enum MailError {
     Denied,
     Upstream(String),
     NotRunning,
-    Timeout,
+    Timeout(&'static str),
 }
 
 /// The outcome of a real send: Mail.app accepted the
@@ -771,9 +781,17 @@ use std::{
 const INBOX_WINDOW: usize = 50;
 
 /// Hard cap on one `osascript` invocation (see the
-/// module docs). Expiry maps to `Upstream` (502).
+/// module docs). Expiry maps to `Timeout` (502).
+/// 120 s (R4 W1 fix, Q-W1-01 (b)): a 50-message window
+/// is up to 151 sequential calls and a single dump or
+/// lazy body fetch can exceed the old 30 s cap on a
+/// real Mac. Every script's own `with timeout` is 120 s
+/// too, so the gateway watchdog — measured from process
+/// start, ahead of any single event's clock — always
+/// wins and a slow call surfaces as the clean
+/// `Timeout`, never as an AppleScript -1712.
 #[cfg(target_os = "macos")]
-const SCRIPT_TIMEOUT_SECS: u64 = 30;
+const SCRIPT_TIMEOUT_SECS: u64 = 120;
 
 /// Uniqueness for the temp files `run_script` captures
 /// output in (gateway requests run concurrently).
@@ -818,7 +836,7 @@ fn inbox_dump_script() -> String {
   set AppleScript's text item delimiters to " "
   return parts as string
 end cleanText
-{DATE_HANDLERS}with timeout of 60 seconds
+{DATE_HANDLERS}with timeout of 120 seconds
   tell application "Mail"
     set totalCount to count messages of inbox
     if totalCount is 0 then
@@ -857,7 +875,7 @@ fn find_meta_script(message_id: &str) -> String {
   set AppleScript's text item delimiters to " "
   return parts as string
 end cleanText
-{DATE_HANDLERS}with timeout of 30 seconds
+{DATE_HANDLERS}with timeout of 120 seconds
   tell application "Mail"
     try
       set m to first message of inbox whose id is {message_id}
@@ -920,7 +938,7 @@ fn send_script(to: &[String], subject: &str, body: &str) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        r#"with timeout of 30 seconds
+        r#"with timeout of 120 seconds
   tell application "Mail"
     set msg to make new outgoing message with properties {{subject:"{subject}", content:"{body}", visible:false}}
     tell msg
@@ -960,7 +978,7 @@ end timeout"#,
 #[cfg(any(target_os = "macos", test))]
 fn delete_script(message_id: &str) -> String {
     format!(
-        r#"with timeout of 30 seconds
+        r#"with timeout of 120 seconds
   tell application "Mail"
     try
       set m to first message of inbox whose id is {message_id}
@@ -1002,7 +1020,7 @@ fn owner_candidates_script() -> String {
   set AppleScript's text item delimiters to " "
   return parts as string
 end cleanText
-with timeout of 30 seconds
+with timeout of 120 seconds
   tell application "Mail"
     set out to ""
     repeat with a in accounts
@@ -1049,7 +1067,7 @@ fn create_mailbox_script(address: &str, name: &str, parent_name: Option<&str>) -
         None => "mailboxes of targetAccount".to_string(),
     };
     format!(
-        r#"with timeout of 30 seconds
+        r#"with timeout of 120 seconds
   tell application "Mail"
     set targetAccount to missing value
     repeat with a in accounts
@@ -1096,7 +1114,7 @@ fn list_mailbox_names_script(address: &str, parent_name: Option<&str>) -> String
         None => "targetAccount".to_string(),
     };
     format!(
-        r#"with timeout of 30 seconds
+        r#"with timeout of 120 seconds
   tell application "Mail"
     set targetAccount to missing value
     repeat with a in accounts
@@ -1155,16 +1173,19 @@ impl AppleScriptMailSource {
     /// `Denied` (the spec's MailSender detects exactly
     /// this), a missing Mail to `NotRunning` (Q-D1-6b-07:
     /// never launch Mail.app for a send — or a read), a
-    /// timeout to `Timeout` (the caller must treat the
+    /// timeout to `Timeout(phase)` (the caller must treat the
     /// outcome as unknown, never guessed), and everything
-    /// else to a generic `Upstream`. Output goes to temp files, not pipes:
+    /// else to a generic `Upstream`. `phase` names the
+    /// call that timed out (Q-W1-03) and is the same
+    /// string the gateway log and the API error body
+    /// report. Output goes to temp files, not pipes:
     /// a large dump could fill a pipe buffer while the
     /// parent polls, deadlocking the wait; temp files
     /// also make the timeout kill clean (no leaked
     /// process, temp files removed either way). Error
     /// strings stay generic on purpose: automation
     /// stderr can contain local paths.
-    fn run_script(script: &str) -> Result<String, MailError> {
+    fn run_script(script: &str, phase: &'static str) -> Result<String, MailError> {
         if !Self::mail_running() {
             return Err(MailError::NotRunning);
         }
@@ -1213,7 +1234,7 @@ impl AppleScriptMailSource {
                         let _ = child.wait();
                         let _ = fs::remove_file(&out_path);
                         let _ = fs::remove_file(&err_path);
-                        return Err(MailError::Timeout);
+                        return Err(MailError::Timeout(phase));
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }
@@ -1256,7 +1277,7 @@ impl AppleScriptMailSource {
         // used the single-line form plus `end if`,
         // which fails osascript compilation outright).
         let script = inbox_dump_script();
-        let dump = Self::run_script(&script)?;
+        let dump = Self::run_script(&script, "dump")?;
         Ok(parse_dump(&dump))
     }
 
@@ -1271,7 +1292,7 @@ impl AppleScriptMailSource {
         // the inbox; older messages and attachments must
         // remain readable after the list window is applied.
         let script = find_meta_script(message_id);
-        let dump = Self::run_script(&script)?;
+        let dump = Self::run_script(&script, "find_meta")?;
         let (metas, _) = parse_dump(&dump);
         metas
             .into_iter()
@@ -1284,7 +1305,7 @@ impl AppleScriptMailSource {
     /// `attachment` so neither re-reads the full inbox).
     fn attachment_names(&self, message_id: &str) -> Result<Vec<String>, MailError> {
         let script = format!(
-            r#"with timeout of 60 seconds
+            r#"with timeout of 120 seconds
   tell application "Mail"
     try
       set m to first message of inbox whose id is {message_id}
@@ -1301,7 +1322,7 @@ end timeout"#,
             message_id = message_id
         );
         let script = script.replace("__WINDOW__", &INBOX_WINDOW.to_string());
-        let names = Self::run_script(&script)?;
+        let names = Self::run_script(&script, "attachments")?;
         Ok(names
             .split(['\r', '\n'])
             .filter(|line| !line.trim().is_empty())
@@ -1334,7 +1355,7 @@ impl Default for AppleScriptMailSource {
 /// form on every platform.
 #[cfg(any(target_os = "macos", test))]
 fn mailbox_script() -> String {
-    r#"with timeout of 30 seconds
+    r#"with timeout of 120 seconds
   tell application "Mail"
     set AppleScript's text item delimiters to " "
     set addrsText to (email addresses of first account) as string
@@ -1352,7 +1373,7 @@ impl MailSource for AppleScriptMailSource {
             return Err(MailError::NotRunning);
         }
         let script = mailbox_script();
-        match Self::run_script(&script) {
+        match Self::run_script(&script, "mailbox") {
             Ok(out) => {
                 let mut parts = out.trim().split('\u{1f}');
                 let name = parts.next().unwrap_or("").to_string();
@@ -1388,7 +1409,7 @@ impl MailSource for AppleScriptMailSource {
         // as a side effect (B2-0) and "not running"
         // could never be reported as 502. run_script
         // gates again, but the explicit check keeps the
-        // intent visible here. 30 s timeout via
+        // intent visible here. 120 s timeout via
         // run_script. The script form is best-effort:
         // window validation on a real Mac is the proof.
         // No accounts configured → Ok(vec![]) (a normal
@@ -1396,7 +1417,7 @@ impl MailSource for AppleScriptMailSource {
         if !Self::mail_running() {
             return Err(MailError::NotRunning);
         }
-        let dump = Self::run_script(&owner_candidates_script())?;
+        let dump = Self::run_script(&owner_candidates_script(), "mailbox")?;
         let mut candidates: Vec<OwnerCandidate> = parse_owner_candidates(&dump)
             .into_iter()
             .map(|(address, name)| OwnerCandidate {
@@ -1419,7 +1440,7 @@ impl MailSource for AppleScriptMailSource {
         // B2-3: the mail_running() gate is REQUIRED
         // (the `owner_candidates` precedent) — without
         // it AppleScript would launch Mail.app as a side
-        // effect (B2-0). 30 s timeout via run_script.
+        // effect (B2-0). 120 s timeout via run_script.
         // The script form is best-effort; the nested
         // form is UNVERIFIED — window validation on a
         // real Mac is the proof. The script's own output
@@ -1429,7 +1450,7 @@ impl MailSource for AppleScriptMailSource {
         if !Self::mail_running() {
             return Err(MailError::NotRunning);
         }
-        let _ = Self::run_script(&create_mailbox_script(address, name, parent_name))?;
+        let _ = Self::run_script(&create_mailbox_script(address, name, parent_name), "mailbox")?;
         Ok(())
     }
 
@@ -1438,14 +1459,14 @@ impl MailSource for AppleScriptMailSource {
         address: &str,
         parent_name: Option<&str>,
     ) -> Result<Vec<String>, MailError> {
-        // B2-3: same mail_running() gate and 30 s
+        // B2-3: same mail_running() gate and 120 s
         // timeout as `create_mailbox`; same UNVERIFIED
         // caveat on the nested form. The parse drops
         // the trailing empty segment.
         if !Self::mail_running() {
             return Err(MailError::NotRunning);
         }
-        let dump = Self::run_script(&list_mailbox_names_script(address, parent_name))?;
+        let dump = Self::run_script(&list_mailbox_names_script(address, parent_name), "mailbox")?;
         Ok(parse_mailbox_names(&dump))
     }
 
@@ -1488,7 +1509,7 @@ impl MailSource for AppleScriptMailSource {
         // multiline bodies survive intact). The loop is
         // windowed like every other loop here.
         let script = format!(
-            r#"with timeout of 60 seconds
+            r#"with timeout of 120 seconds
   tell application "Mail"
     try
       set m to first message of inbox whose id is {message_id}
@@ -1501,7 +1522,7 @@ end timeout"#,
             message_id = message_id
         );
         let script = script.replace("__WINDOW__", &INBOX_WINDOW.to_string());
-        let body = Self::run_script(&script)?;
+        let body = Self::run_script(&script, "body")?;
         let body = body.replace("\r\n", "\n").replace('\r', "\n");
         let body = body.trim_end_matches('\n').to_string();
         if body.trim() == "«BU2AGENT_MESSAGE_NOT_FOUND»" {
@@ -1542,7 +1563,7 @@ end timeout"#,
         ));
         let path_str = path.to_string_lossy().to_string();
         let script = format!(
-            r#"with timeout of 60 seconds
+            r#"with timeout of 120 seconds
   tell application "Mail"
     try
       set m to first message of inbox whose id is {message_id}
@@ -1563,7 +1584,7 @@ end timeout"#,
             path_str = path_str
         );
         let script = script.replace("__WINDOW__", &INBOX_WINDOW.to_string());
-        match Self::run_script(&script) {
+        match Self::run_script(&script, "attachments") {
             Ok(out) if out.trim() == "ok" => {
                 let bytes = std::fs::read(&path).map_err(|_| {
                     MailError::Upstream("could not read saved attachment".to_string())
@@ -1593,12 +1614,12 @@ end timeout"#,
         // `send_script`); window validation on a real Mac
         // is the proof. `run_script` already gates on
         // Mail.app running (Q-D1-6b-07) and maps the
-        // 30 s kill to `Timeout`. An empty script result
+        // 120 s kill to `Timeout`. An empty script result
         // means Mail accepted the send but the id could
         // not be read back — native_id stays None
         // (Q-D1-6b-08), never fabricated.
         let script = send_script(to, subject, body);
-        let out = Self::run_script(&script)?;
+        let out = Self::run_script(&script, "send")?;
         let native_id = out.trim().to_string();
         Ok(SentMessage {
             native_id: if native_id.is_empty() {
@@ -1614,7 +1635,7 @@ end timeout"#,
         // form. Mail ids are integers; a non-numeric id
         // can never match, and must not reach the script.
         // `run_script` already gates on Mail.app running
-        // (Q-D1-6b-07) and maps the 30 s kill to
+        // (Q-D1-6b-07) and maps the 120 s kill to
         // `Timeout`. The script's own sentinel maps a
         // lookup miss to `NotFound`; any other unexpected
         // output is an upstream failure, never a success.
@@ -1622,7 +1643,7 @@ end timeout"#,
             return Err(MailError::NotFound("message"));
         }
         let script = delete_script(message_id);
-        let out = Self::run_script(&script)?;
+        let out = Self::run_script(&script, "delete")?;
         match out.trim() {
             "deleted" => Ok(()),
             "«BU2AGENT_MESSAGE_NOT_FOUND»" => Err(MailError::NotFound("message")),
@@ -1866,7 +1887,7 @@ mod tests {
         // Mac. This guard only locks the construction:
         // iterate accounts, read each account's user
         // name + email addresses, one line per address
-        // with the character-id-31 separator, 30 s
+        // with the character-id-31 separator, 120 s
         // timeout, and no write verb anywhere.
         let script = owner_candidates_script();
         assert!(
@@ -1906,8 +1927,8 @@ mod tests {
             "field separator missing: {script}"
         );
         assert!(
-            script.contains("with timeout of 30 seconds"),
-            "30 s timeout missing: {script}"
+            script.contains("with timeout of 120 seconds"),
+            "120 s timeout missing: {script}"
         );
         assert!(
             !script.to_lowercase().contains("delete"),
@@ -2135,5 +2156,44 @@ mod tests {
             !script.contains("empty trash"),
             "trash emptying must never appear: {script}"
         );
+    }
+
+    #[test]
+    fn scripts_timeout_covers_gateway_cap() {
+        // R4 W1 fix, Q-W1-01 (b): the gateway kills
+        // osascript at SCRIPT_TIMEOUT_SECS (120 s); every
+        // script's own `with timeout` must be at least
+        // that long, or a slow call fails inside
+        // AppleScript (-1712) instead of surfacing the
+        // gateway's clean `Timeout(phase)` — and the
+        // per-message skip (fetch_window) only applies to
+        // `Timeout`, so a short inner timeout would let
+        // one slow message kill the whole window again.
+        // Same rule as the contacts module's
+        // `dump_script_timeout_covers_gateway_cap`
+        // (MCL-2 W3-1). The literal 120 here is
+        // SCRIPT_TIMEOUT_SECS — the const itself is
+        // macOS-only, so this platform-independent test
+        // pins the number; change both together.
+        // (The attachment-names / body / attachment-save
+        // scripts are inline in the macOS-only methods,
+        // not builders, so this test cannot reach them;
+        // their 120 s literals are grep-verified.)
+        let to = vec!["a@example.invalid".to_string()];
+        for script in [
+            inbox_dump_script(),
+            find_meta_script("12345"),
+            send_script(&to, "s", "b"),
+            delete_script("12345"),
+            owner_candidates_script(),
+            create_mailbox_script("a@example.invalid", "n", None),
+            list_mailbox_names_script("a@example.invalid", None),
+            mailbox_script(),
+        ] {
+            assert!(
+                script.contains("with timeout of 120 seconds"),
+                "script timeout must cover the 120 s gateway cap: {script}"
+            );
+        }
     }
 }

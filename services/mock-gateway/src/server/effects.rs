@@ -129,7 +129,7 @@ pub(crate) fn email_error_text(err: MailError) -> String {
         MailError::Upstream(_) => "mail source error".to_string(),
         // D1-6b-1: the loop-tool text stays generic —
         // the send route distinguishes these itself.
-        MailError::NotRunning | MailError::Timeout => "mail source error".to_string(),
+        MailError::NotRunning | MailError::Timeout(_) => "mail source error".to_string(),
     }
 }
 

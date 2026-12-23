@@ -174,7 +174,7 @@ impl MailSource for FakeMailSource {
             }),
             FakeMode::NotRunning => Err(MailError::NotRunning),
             FakeMode::Denied => Err(MailError::Denied),
-            FakeMode::Timeout => Err(MailError::Timeout),
+            FakeMode::Timeout => Err(MailError::Timeout("send")),
             FakeMode::Unavailable => Err(MailError::Unavailable(
                 "mail source unavailable in tests".to_string(),
             )),
@@ -186,7 +186,7 @@ impl MailSource for FakeMailSource {
             FakeMode::Ok => {}
             FakeMode::NotRunning => return Err(MailError::NotRunning),
             FakeMode::Denied => return Err(MailError::Denied),
-            FakeMode::Timeout => return Err(MailError::Timeout),
+            FakeMode::Timeout => return Err(MailError::Timeout("delete")),
             FakeMode::Unavailable => {
                 return Err(MailError::Unavailable(
                     "mail source unavailable in tests".to_string(),

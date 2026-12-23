@@ -156,7 +156,7 @@ impl MailSource for FakeMailSource {
                     native_id: Some("4242".to_string()),
                 })
             }
-            FakeMode::Timeout => Err(MailError::Timeout),
+            FakeMode::Timeout => Err(MailError::Timeout("send")),
             FakeMode::Unavailable => Err(MailError::Unavailable(
                 "mail source unavailable in tests".to_string(),
             )),
@@ -179,7 +179,7 @@ impl MailSource for FakeMailSource {
                     verified: false,
                 },
             ]),
-            FakeMode::Timeout => Err(MailError::Timeout),
+            FakeMode::Timeout => Err(MailError::Timeout("mailbox")),
             FakeMode::Unavailable => Err(MailError::Unavailable(
                 "mail source unavailable in tests".to_string(),
             )),

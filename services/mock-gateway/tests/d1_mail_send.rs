@@ -136,7 +136,7 @@ impl MailSource for FakeMailSource {
             }
             FakeMode::NotRunning => Err(MailError::NotRunning),
             FakeMode::Denied => Err(MailError::Denied),
-            FakeMode::Timeout => Err(MailError::Timeout),
+            FakeMode::Timeout => Err(MailError::Timeout("send")),
             FakeMode::Unavailable => Err(MailError::Unavailable(
                 "mail source unavailable in tests".to_string(),
             )),

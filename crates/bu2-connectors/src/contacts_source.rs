@@ -138,6 +138,12 @@ impl ContactContent {
 /// -> 501, `Denied` -> 403, `Upstream` / `NotRunning` /
 /// `Timeout` -> 502 on the read paths). Separate type so
 /// no contacts error ever renders as a mail error.
+///
+/// `Timeout` carries the phase of the call that timed
+/// out (R4 W1 fix, Q-W1-03): one of `contacts-dump`,
+/// `contact`, `create`, `update`, `delete` — the same
+/// string in the gateway log (`{e:?}`) and in the API
+/// error body, so a timeout never needs guessing again.
 #[derive(Debug, Clone)]
 pub enum ContactsError {
     NotFound(&'static str),
@@ -145,7 +151,7 @@ pub enum ContactsError {
     Denied,
     Upstream(String),
     NotRunning,
-    Timeout,
+    Timeout(&'static str),
 }
 
 /// Live-query contacts source (no sync cache in MCL-2;
@@ -713,10 +719,11 @@ pub fn parse_contact_content_line(text: &str) -> Option<ContactContent> {
 
 /// Hard cap on one `osascript` invocation (the
 /// mail_source.rs pattern). Expiry maps to `Timeout`.
-/// 120 s, not mail's 30 s: a full dump over ~184 cards
-/// takes ~30 s, so 30 s straddled the real duration —
-/// the identical first sync passed while the second
-/// timed out (MCL-2 round 4, W3-1). Matches the desktop
+/// 120 s, same as mail's 120 s (R4 W1 fix, Q-W1-01
+/// (b)): a full dump over ~184 cards takes ~30 s, so
+/// 30 s straddled the real duration — the identical
+/// first sync passed while the second timed out
+/// (MCL-2 round 4, W3-1). Matches the desktop
 /// sync client's 120 s timeout. Keep in step with the
 /// script's own `with timeout` (see the
 /// `dump_script_timeout_covers_gateway_cap` test).
@@ -765,11 +772,13 @@ impl AppleScriptContactsSource {
     /// `SCRIPT_TIMEOUT_SECS` (the mail_source.rs
     /// `run_script` precedent: temp files, not pipes;
     /// automation denial -> `Denied`; missing app ->
-    /// `NotRunning`; timeout -> `Timeout`; everything
-    /// else -> generic `Upstream`). Error strings stay
-    /// generic on purpose: automation stderr can contain
-    /// local paths.
-    fn run_script(script: &str) -> Result<String, ContactsError> {
+    /// `NotRunning`; timeout -> `Timeout(phase)`; everything
+    /// else -> generic `Upstream`). `phase` names the
+    /// call that timed out (Q-W1-03) and is the same
+    /// string the gateway log and the API error body
+    /// report. Error strings stay generic on purpose:
+    /// automation stderr can contain local paths.
+    fn run_script(script: &str, phase: &'static str) -> Result<String, ContactsError> {
         if !Self::contacts_running() {
             return Err(ContactsError::NotRunning);
         }
@@ -822,7 +831,7 @@ impl AppleScriptContactsSource {
                         let _ = child.wait();
                         let _ = fs::remove_file(&out_path);
                         let _ = fs::remove_file(&err_path);
-                        return Err(ContactsError::Timeout);
+                        return Err(ContactsError::Timeout(phase));
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }
@@ -850,7 +859,7 @@ impl Default for AppleScriptContactsSource {
 #[cfg(target_os = "macos")]
 impl ContactsSource for AppleScriptContactsSource {
     fn contacts(&self, limit: usize, offset: usize) -> Result<Vec<ContactView>, ContactsError> {
-        let dump = Self::run_script(&contacts_dump_script())?;
+        let dump = Self::run_script(&contacts_dump_script(), "contacts-dump")?;
         let views = parse_contacts_dump(&dump);
         Ok(views.into_iter().skip(offset).take(limit).collect())
     }
@@ -859,7 +868,7 @@ impl ContactsSource for AppleScriptContactsSource {
         &self,
         native_id: &str,
     ) -> Result<Option<ContactContent>, ContactsError> {
-        let out = Self::run_script(&contact_content_script(native_id))?;
+        let out = Self::run_script(&contact_content_script(native_id), "contact")?;
         let trimmed = out.trim();
         if trimmed == CONTACT_NOT_FOUND_SENTINEL {
             return Ok(None);
@@ -873,7 +882,7 @@ impl ContactsSource for AppleScriptContactsSource {
     }
 
     fn create_contact(&self, content: &ContactContent) -> Result<String, ContactsError> {
-        let out = Self::run_script(&contact_create_script(content))?;
+        let out = Self::run_script(&contact_create_script(content), "create")?;
         let native_id = out.trim().to_string();
         if native_id.is_empty() {
             return Err(ContactsError::Upstream(
@@ -888,7 +897,7 @@ impl ContactsSource for AppleScriptContactsSource {
         native_id: &str,
         content: &ContactContent,
     ) -> Result<(), ContactsError> {
-        let out = Self::run_script(&contact_update_script(native_id, content))?;
+        let out = Self::run_script(&contact_update_script(native_id, content), "update")?;
         let trimmed = out.trim();
         if trimmed == CONTACT_NOT_FOUND_SENTINEL {
             return Err(ContactsError::NotFound("unknown contact"));
@@ -902,7 +911,7 @@ impl ContactsSource for AppleScriptContactsSource {
     }
 
     fn delete_contact(&self, native_id: &str) -> Result<(), ContactsError> {
-        let out = Self::run_script(&contact_delete_script(native_id))?;
+        let out = Self::run_script(&contact_delete_script(native_id), "delete")?;
         let trimmed = out.trim();
         if trimmed == CONTACT_NOT_FOUND_SENTINEL {
             return Err(ContactsError::NotFound("unknown contact"));

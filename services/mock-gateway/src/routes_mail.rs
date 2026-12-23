@@ -96,9 +96,16 @@ pub(crate) fn mail_error_response(err: MailError, not_found_what: &'static str) 
         // D1-6b-1: same 502 as any other upstream
         // failure on the read paths; the send route
         // matches on the variant itself, not the status.
-        MailError::NotRunning | MailError::Timeout => (
+        MailError::NotRunning => (
             StatusCode::BAD_GATEWAY,
             Json(serde_json::json!({ "error": "mail source error" })),
+        )
+            .into_response(),
+        // Q-W1-03: the API carries the same timeout
+        // phase the gateway log reports.
+        MailError::Timeout(phase) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": "mail source error", "phase": phase })),
         )
             .into_response(),
     }
@@ -563,7 +570,7 @@ pub(crate) async fn email_send(
     .await;
     let outcome = match send_result {
         Ok(result) => result,
-        Err(_) => Err(MailError::Timeout),
+        Err(_) => Err(MailError::Timeout("send")),
     };
     let policy_version = current_policy_version_id(&state).unwrap_or_default();
     match outcome {
@@ -651,7 +658,7 @@ pub(crate) async fn email_send(
             // is opened by the transition itself. Every
             // other gateway-side failure is Failed.
             let (status, error, outcome) = match err {
-                MailError::Timeout => (
+                MailError::Timeout(_) => (
                     StatusCode::BAD_GATEWAY,
                     "mail source error",
                     LedgerOutcome::Unknown,
@@ -1036,7 +1043,7 @@ pub(crate) async fn email_message_delete(
         tokio::task::spawn_blocking(move || source.delete(&delete_id)).await;
     let outcome = match delete_result {
         Ok(result) => result,
-        Err(_) => Err(MailError::Timeout),
+        Err(_) => Err(MailError::Timeout("delete")),
     };
     match outcome {
         Ok(()) => {
@@ -1104,7 +1111,7 @@ pub(crate) async fn email_message_delete(
             // to delete. Every other gateway-side failure
             // is Failed.
             let (status, error, outcome) = match err {
-                MailError::Timeout => (
+                MailError::Timeout(_) => (
                     StatusCode::BAD_GATEWAY,
                     "mail source error",
                     LedgerOutcome::Unknown,
@@ -1604,7 +1611,7 @@ pub(crate) async fn email_owner_challenge_create(
     .await;
     let outcome = match send_result {
         Ok(result) => result,
-        Err(_) => Err(MailError::Timeout),
+        Err(_) => Err(MailError::Timeout("send")),
     };
     let policy_version = current_policy_version_id(&state).unwrap_or_default();
     let address_hash = crate::mail_owner::challenge_address_hash(&candidate.address);
@@ -1721,7 +1728,7 @@ pub(crate) async fn email_owner_challenge_create(
             // challenge whose code never arrived is
             // useless, and the retry supersedes nothing.
             let (status, error, outcome) = match err {
-                MailError::Timeout => (
+                MailError::Timeout(_) => (
                     StatusCode::BAD_GATEWAY,
                     "mail source error",
                     LedgerOutcome::Unknown,
@@ -2452,7 +2459,7 @@ pub(crate) async fn email_mailbox_create(
     .await;
     let outcome = match create_result {
         Ok(result) => result,
-        Err(_) => Err(MailError::Timeout),
+        Err(_) => Err(MailError::Timeout("mailbox")),
     };
     let policy_version = current_policy_version_id(&state).unwrap_or_default();
     match outcome {
@@ -2571,7 +2578,7 @@ pub(crate) async fn email_mailbox_create(
             // is opened by the transition itself. Every
             // other gateway-side failure is Failed.
             let (status, error, outcome) = match err {
-                MailError::Timeout => (
+                MailError::Timeout(_) => (
                     StatusCode::BAD_GATEWAY,
                     "mail source error",
                     LedgerOutcome::Unknown,

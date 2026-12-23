@@ -71,21 +71,44 @@ fn mark_first_boot_hot_sync_done(
 
 /// What one hot-sync run did. `already_done` is true
 /// when the mark was already set (nothing ran).
+/// Each leg reports its own error (R4 W1 fix,
+/// Q-W1-02 (a)): a leg that fails records its error
+/// here and does not stop the other legs — only the
+/// mark still requires all three to succeed. `None`
+/// means the leg succeeded.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FirstBootHotSyncReport {
     pub already_done: bool,
     pub mail_synced: usize,
     pub calendar_synced: usize,
     pub contacts_synced: usize,
+    pub mail_error: Option<String>,
+    pub calendar_error: Option<String>,
+    pub contacts_error: Option<String>,
+}
+
+impl FirstBootHotSyncReport {
+    /// True when every leg ran without error. (An
+    /// `already_done` report has no leg errors either;
+    /// callers check `already_done` first.)
+    pub fn all_succeeded(&self) -> bool {
+        self.mail_error.is_none()
+            && self.calendar_error.is_none()
+            && self.contacts_error.is_none()
+    }
 }
 
 /// Run the first-boot hot sync: mail + calendar +
 /// contacts, once, then mark it done. Returns
 /// `already_done` without touching any source when
-/// the mark is set. Any leg's failure aborts the run
-/// with `Err` and leaves the mark unset (the next
-/// start retries); legs that already committed stay
-/// committed — they are idempotent on re-run.
+/// the mark is set. Legs are independent (R4 W1 fix,
+/// Q-W1-02 (a)): a leg that fails records its error
+/// in the report and does not stop the other legs;
+/// the run still returns `Ok` and the mark is set
+/// only when all three succeeded. Legs that already
+/// committed stay committed — they are idempotent on
+/// re-run. `Err` is reserved for preconditions and
+/// DB errors (SQLite mode, the mark read/write).
 pub fn run_first_boot_hot_sync(
     state: &AppState,
 ) -> Result<FirstBootHotSyncReport, String> {
@@ -108,86 +131,131 @@ pub fn run_first_boot_hot_sync(
     // inside it — the `POST /api/email/sync` shape.
     // A failed mailbox lookup only skips promise edges
     // (Deviation D-1); the sync still runs.
-    let messages = crate::mail_sync::fetch_window(state.mail_source.as_ref())
-        .map_err(|e| format!("first-boot hot sync: mail fetch failed: {e:?}"))?;
-    let owner_email = state
-        .mail_source
-        .mailbox()
-        .ok()
-        .and_then(|info| info.address);
-    let mail_synced = {
-        let mut conn = sqlite.lock().expect("sqlite lock");
-        crate::mail_sync::record_sync(
-            &mut conn,
-            &messages,
-            crate::mail_sync::MAIL_SOURCE_ID,
-            &state.origin_device_id,
-            owner_email.as_deref(),
-        )
-        .map_err(|e| format!("first-boot hot sync: mail record failed: {e}"))?
-        .synced_count
+    let (mail_synced, mail_error) = match crate::mail_sync::fetch_window(state.mail_source.as_ref())
+    {
+        Ok(messages) => {
+            let owner_email = state
+                .mail_source
+                .mailbox()
+                .ok()
+                .and_then(|info| info.address);
+            let mut conn = sqlite.lock().expect("sqlite lock");
+            match crate::mail_sync::record_sync(
+                &mut conn,
+                &messages,
+                crate::mail_sync::MAIL_SOURCE_ID,
+                &state.origin_device_id,
+                owner_email.as_deref(),
+            ) {
+                Ok(result) => (result.synced_count, None),
+                Err(e) => (
+                    0,
+                    Some(format!("first-boot hot sync: mail record failed: {e}")),
+                ),
+            }
+        }
+        Err(e) => (
+            0,
+            Some(format!("first-boot hot sync: mail fetch failed: {e:?}")),
+        ),
     };
     // Calendar: same shape as `POST /api/calendar/sync`.
-    let events = state
-        .calendar_backend
-        .list_events()
-        .map_err(|e| format!("first-boot hot sync: calendar list failed: {e:?}"))?;
-    let calendar_synced = {
-        let mut conn = sqlite.lock().expect("sqlite lock");
-        crate::calendar_store::record_calendar_sync(
-            &mut conn,
-            &events,
-            crate::calendar_store::CALENDAR_SOURCE_ID,
-            &state.origin_device_id,
-        )
-        .map_err(|e| format!("first-boot hot sync: calendar record failed: {e}"))?
-        .synced_count
+    let (calendar_synced, calendar_error) = match state.calendar_backend.list_events() {
+        Ok(events) => {
+            let mut conn = sqlite.lock().expect("sqlite lock");
+            match crate::calendar_store::record_calendar_sync(
+                &mut conn,
+                &events,
+                crate::calendar_store::CALENDAR_SOURCE_ID,
+                &state.origin_device_id,
+            ) {
+                Ok(result) => (result.synced_count, None),
+                Err(e) => (
+                    0,
+                    Some(format!(
+                        "first-boot hot sync: calendar record failed: {e}"
+                    )),
+                ),
+            }
+        }
+        Err(e) => (
+            0,
+            Some(format!(
+                "first-boot hot sync: calendar list failed: {e:?}"
+            )),
+        ),
     };
     // Contacts: same shape as `POST /api/contacts/sync`.
-    let contacts = state
-        .contacts_source
-        .contacts(usize::MAX, 0)
-        .map_err(|e| format!("first-boot hot sync: contacts list failed: {e:?}"))?;
-    let contacts_synced = {
-        let mut conn = sqlite.lock().expect("sqlite lock");
-        crate::contacts_sync::record_sync(
-            &mut conn,
-            &contacts,
-            crate::contacts_sync::CONTACTS_SOURCE_ID,
-            &state.origin_device_id,
-        )
-        .map_err(|e| format!("first-boot hot sync: contacts record failed: {e}"))?
-        .synced_count
+    let (contacts_synced, contacts_error) = match state.contacts_source.contacts(usize::MAX, 0) {
+        Ok(contacts) => {
+            let mut conn = sqlite.lock().expect("sqlite lock");
+            match crate::contacts_sync::record_sync(
+                &mut conn,
+                &contacts,
+                crate::contacts_sync::CONTACTS_SOURCE_ID,
+                &state.origin_device_id,
+            ) {
+                Ok(result) => (result.synced_count, None),
+                Err(e) => (
+                    0,
+                    Some(format!(
+                        "first-boot hot sync: contacts record failed: {e}"
+                    )),
+                ),
+            }
+        }
+        Err(e) => (
+            0,
+            Some(format!(
+                "first-boot hot sync: contacts list failed: {e:?}"
+            )),
+        ),
     };
     // All three legs succeeded: set the mark, then wake
     // the vector backfill for the new chunks (no-op
     // without a loaded model, no-op while one runs).
-    {
-        let mut conn = sqlite.lock().expect("sqlite lock");
-        mark_first_boot_hot_sync_done(&mut conn)?;
+    // On a partial run the mark stays unset, the
+    // backfill is not woken, and the next start retries
+    // the whole sync (every leg is idempotent).
+    let all_succeeded =
+        mail_error.is_none() && calendar_error.is_none() && contacts_error.is_none();
+    if all_succeeded {
+        {
+            let mut conn = sqlite.lock().expect("sqlite lock");
+            mark_first_boot_hot_sync_done(&mut conn)?;
+        }
+        crate::vector_backfill::spawn_vector_backfill(state);
     }
-    crate::vector_backfill::spawn_vector_backfill(state);
     Ok(FirstBootHotSyncReport {
         already_done: false,
         mail_synced,
         calendar_synced,
         contacts_synced,
+        mail_error,
+        calendar_error,
+        contacts_error,
     })
 }
 
 /// Spawn the first-boot hot sync as a background task
 /// (called from `main.rs` next to the search / vector
 /// backfill spawns). Never blocks startup, never
-/// panics: a failure only logs — the mark stays unset
-/// and the next start retries.
+/// panics: a partial run only logs — the mark stays
+/// unset and the next start retries.
 pub fn spawn_first_boot_hot_sync(state: &AppState) {
     let owned = state.clone();
     tokio::spawn(async move {
         match run_first_boot_hot_sync(&owned) {
             Ok(report) if report.already_done => {}
-            Ok(report) => {
+            Ok(report) if report.all_succeeded() => {
                 eprintln!(
                     "[first-boot] hot sync done: mail={} calendar={} contacts={}",
+                    report.mail_synced, report.calendar_synced, report.contacts_synced
+                );
+            }
+            Ok(report) => {
+                eprintln!(
+                    "[first-boot] hot sync partial: mail={} calendar={} contacts={} (retries on next start)",
                     report.mail_synced, report.calendar_synced, report.contacts_synced
                 );
             }

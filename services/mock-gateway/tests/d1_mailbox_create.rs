@@ -118,7 +118,7 @@ impl FakeMailSource {
 
     fn mode_err(mode: FakeMode) -> MailError {
         match mode {
-            FakeMode::Timeout => MailError::Timeout,
+            FakeMode::Timeout => MailError::Timeout("mailbox"),
             FakeMode::Unavailable => MailError::Unavailable(
                 "mail create unavailable in tests".to_string(),
             ),

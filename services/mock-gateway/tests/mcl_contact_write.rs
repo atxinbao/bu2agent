@@ -109,7 +109,7 @@ impl MutableFakeContactsSource {
             FakeMode::Ok => Ok(()),
             FakeMode::NotRunning => Err(ContactsError::NotRunning),
             FakeMode::Denied => Err(ContactsError::Denied),
-            FakeMode::Timeout => Err(ContactsError::Timeout),
+            FakeMode::Timeout => Err(ContactsError::Timeout("write")),
             FakeMode::Unavailable => Err(ContactsError::Unavailable(
                 "contacts source unavailable in tests".to_string(),
             )),
@@ -163,7 +163,7 @@ impl ContactsSource for MutableFakeContactsSource {
             FakeMode::Ok => {}
             FakeMode::NotRunning => return Err(ContactsError::NotRunning),
             FakeMode::Denied => return Err(ContactsError::Denied),
-            FakeMode::Timeout => return Err(ContactsError::Timeout),
+            FakeMode::Timeout => return Err(ContactsError::Timeout("contact")),
             FakeMode::Unavailable => {
                 return Err(ContactsError::Unavailable(
                     "contacts source unavailable in tests".to_string(),

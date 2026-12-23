@@ -142,8 +142,16 @@ pub enum MailSyncError {
 /// `message()` per id fetches the body (needed for the
 /// `body_hash`). A message that leaves the window
 /// between the two calls is a benign skip (`NotFound`);
-/// any other source failure aborts the sync — a partial
-/// fetch must not be recorded as a successful sync.
+/// a message whose read times out is a benign skip too
+/// (R4 W1 fix, Q-W1-01 (b)): the timeout is logged as
+/// a warning with its phase and the fetch continues
+/// with the next message, so one slow message can no
+/// longer kill the whole window. Any other source
+/// failure aborts the sync. A skipped message is
+/// simply absent from the synced set — the mail cursor
+/// is the content hash of that set, so the next sync
+/// retries it; nothing is lost, nothing is recorded
+/// as synced that was not.
 pub fn fetch_window(source: &dyn MailSource) -> Result<Vec<MessageView>, MailError> {
     let threads = source.threads(200, 0)?;
     let mut messages = Vec::new();
@@ -152,6 +160,12 @@ pub fn fetch_window(source: &dyn MailSource) -> Result<Vec<MessageView>, MailErr
             match source.message(&native_id) {
                 Ok(message) => messages.push(message),
                 Err(MailError::NotFound(_)) => continue,
+                Err(MailError::Timeout(phase)) => {
+                    eprintln!(
+                        "warning: mail fetch skipped message {native_id} after {phase} timeout"
+                    );
+                    continue;
+                }
                 Err(other) => return Err(other),
             }
         }
@@ -624,4 +638,133 @@ pub fn next_mail_number(conn: &Connection) -> Result<u64, String> {
         }
     }
     Ok(next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mail_source::{AttachmentData, MailboxInfo, SentMessage, SetupInfo, ThreadView};
+
+    /// Fake source whose middle message is slow: its
+    /// body read times out (phase "body").
+    struct SlowMessageSource;
+
+    impl MailSource for SlowMessageSource {
+        fn mailbox(&self) -> Result<MailboxInfo, MailError> {
+            Ok(MailboxInfo {
+                configured: true,
+                address: Some("test@example.invalid".to_string()),
+                name: None,
+                source: "test".to_string(),
+            })
+        }
+
+        fn setup(&self) -> Result<SetupInfo, MailError> {
+            Err(MailError::Unavailable(
+                "setup unavailable in tests".to_string(),
+            ))
+        }
+
+        fn threads(&self, limit: usize, offset: usize) -> Result<Vec<ThreadView>, MailError> {
+            let thread = ThreadView {
+                thread_id: "t1".to_string(),
+                subject: "test".to_string(),
+                message_ids: vec![
+                    "m1".to_string(),
+                    "m2".to_string(),
+                    "m3".to_string(),
+                ],
+                message_count: 3,
+                snippet: String::new(),
+            };
+            Ok(vec![thread].into_iter().skip(offset).take(limit).collect())
+        }
+
+        fn thread(&self, thread_id: &str) -> Result<ThreadView, MailError> {
+            self.threads(200, 0)?
+                .into_iter()
+                .find(|t| t.thread_id == thread_id)
+                .ok_or(MailError::NotFound("thread"))
+        }
+
+        fn message(&self, message_id: &str) -> Result<MessageView, MailError> {
+            if message_id == "m2" {
+                return Err(MailError::Timeout("body"));
+            }
+            Ok(MessageView {
+                message_id: message_id.to_string(),
+                from: "a@example.invalid".to_string(),
+                to: vec!["test@example.invalid".to_string()],
+                date: "2026-12-20T10:00:00+00:00".to_string(),
+                subject: "s".to_string(),
+                body_text: "b".to_string(),
+                attachments: vec![],
+            })
+        }
+
+        fn attachment(
+            &self,
+            _message_id: &str,
+            _index: usize,
+        ) -> Result<AttachmentData, MailError> {
+            Err(MailError::NotFound("attachment"))
+        }
+
+        fn send(
+            &self,
+            _to: &[String],
+            _subject: &str,
+            _body: &str,
+        ) -> Result<SentMessage, MailError> {
+            Err(MailError::Unavailable(
+                "send unavailable in tests".to_string(),
+            ))
+        }
+    }
+
+    #[test]
+    fn fetch_window_skips_a_single_timed_out_message() {
+        // R4 W1 fix, Q-W1-01 (b): one slow message must
+        // not kill the window — it is skipped, the rest
+        // still sync.
+        let messages = fetch_window(&SlowMessageSource).expect("fetch runs");
+        let ids: Vec<&str> = messages.iter().map(|m| m.message_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["m1", "m3"],
+            "only the timed-out message is skipped"
+        );
+    }
+
+    #[test]
+    fn record_sync_cursor_covers_only_the_synced_set() {
+        // Same fixture through record_sync: the skipped
+        // message never reaches the table, so the cursor
+        // (sha256 of the canonical JSON of the sorted
+        // synced native ids) covers m1 + m3 only — the
+        // next sync retries m2 instead of recording it
+        // as synced.
+        let messages = fetch_window(&SlowMessageSource).expect("fetch runs");
+        let mut conn = Connection::open_in_memory().expect("in-memory db");
+        bu2_storage_graph::sqlite_store::apply_migrations(&mut conn).expect("migrate");
+        let result = record_sync(&mut conn, &messages, MAIL_SOURCE_ID, "test-device", None)
+            .expect("record runs");
+        assert_eq!(result.synced_count, 2);
+        assert_eq!(result.total_count, 2);
+        let ids: Vec<String> = conn
+            .prepare("SELECT native_id FROM mail_messages ORDER BY native_id ASC")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(ids, vec!["m1".to_string(), "m3".to_string()]);
+        // Independently recomputed from the stored rows
+        // (the documented cursor formula), never copied
+        // from the sync's own output.
+        assert_eq!(
+            result.cursor,
+            sha256_hex(serde_json::to_string(&ids).unwrap().as_bytes())
+        );
+    }
 }

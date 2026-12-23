@@ -173,9 +173,13 @@ import {
 } from "./domain/settings_client";
 import { SettingsView } from "./views/SettingsView";
 import { SearchClient, type SearchGateway } from "./domain/search_client";
+import { InvokeSearchClient } from "./domain/invoke_search_client";
 import { CommitmentsClient, type CommitmentsGateway } from "./domain/commitments_client";
+import { InvokeCommitmentsClient } from "./domain/invoke_commitments_client";
 import { McpClient, type McpGateway } from "./domain/mcp_client";
+import { InvokeMcpClient } from "./domain/invoke_mcp_client";
 import { EntitiesClient, type EntitiesGateway } from "./domain/entities_client";
+import { InvokeEntitiesClient } from "./domain/invoke_entities_client";
 import { HomeView, type SpotlightQuery } from "./views/HomeView";
 import { SpotlightView } from "./views/SpotlightView";
 
@@ -385,10 +389,10 @@ export function App() {
           assignments: new InvokeAssignmentsClient(),
           evidence: new InvokeEvidenceClient(),
           engineering: new InvokeEngineeringClient(),
-          search: new SearchClient(MOCK_BASE_URL),
-          commitments: new CommitmentsClient(MOCK_BASE_URL),
-          mcp: new McpClient(MOCK_BASE_URL),
-          entities: new EntitiesClient(MOCK_BASE_URL),
+          search: new InvokeSearchClient(),
+          commitments: new InvokeCommitmentsClient(),
+          mcp: new InvokeMcpClient(),
+          entities: new InvokeEntitiesClient(),
         };
         transportName = "invoke (Rust client)";
       } catch {

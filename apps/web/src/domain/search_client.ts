@@ -6,15 +6,16 @@
 // the mapping lives here, not in the view. Read-only,
 // no new HTTP route.
 //
-// NOTE (R4, transport): there is no Tauri `search_*`
-// invoke command in the shell yet, so this HTTP client
-// is used in both transports (the shell's CSP is null,
-// so the packaged webview can fetch the localhost
-// gateway directly). If the shell later adds search
-// invoke commands, add an InvokeSearchClient the way
-// InvokeCalendarClient mirrors CalendarClient and
-// switch App.tsx over; the SearchGateway interface
-// already hides the transport from the views.
+// NOTE (R4 W1 fix, transport): the shell now has a
+// Tauri `search_query` invoke command
+// (InvokeSearchClient, backed by the Rust
+// SearchClient), so the packaged app uses the invoke
+// transport and this HTTP client is only the
+// browser-preview fallback (the shell's CSP is null,
+// so the packaged webview could fetch the localhost
+// gateway directly — that is what window round r1
+// did, against a hardcoded 3001, while the attached
+// gateway was on 3106).
 
 export interface SearchResult {
   sourceType: string;

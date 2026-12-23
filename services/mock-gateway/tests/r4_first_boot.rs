@@ -505,9 +505,11 @@ fn r4_first_boot_hot_sync_warms_three_sources() {
     assert_eq!(cursor(&conn, "contacts-source"), contacts_cursor_before);
 }
 
-/// R4 spike 1b: a failed leg leaves the mark unset
-/// (nothing is recorded as done) and the next start
-/// retries the whole sync.
+/// R4 W1 fix, Q-W1-02 (a): a failed leg no longer
+/// aborts the run — the other legs still sync, the
+/// mark stays unset, and the next start retries the
+/// whole sync (the failed leg's rows land then; the
+/// legs that already succeeded are idempotent).
 #[test]
 fn r4_first_boot_hot_sync_retries_after_failure() {
     let dir = temp_dir("first-boot-retry");
@@ -516,20 +518,46 @@ fn r4_first_boot_hot_sync_retries_after_failure() {
     mail.set_fail(true);
     let state = build_state(&dir, mail.clone(), calendar, contacts);
 
-    let err = run_first_boot_hot_sync(&state).expect_err("failing mail aborts the run");
-    assert!(err.contains("mail fetch"), "{err}");
+    let report = run_first_boot_hot_sync(&state).expect("a failed leg still returns Ok");
+    assert!(!report.already_done);
+    assert!(!report.all_succeeded(), "mail failed, so not all legs succeeded");
+    assert_eq!(report.mail_synced, 0, "the failed mail leg synced nothing");
+    assert_eq!(report.calendar_synced, 1, "calendar still synced");
+    assert_eq!(report.contacts_synced, 1, "contacts still synced");
+    assert!(
+        report
+            .mail_error
+            .as_deref()
+            .map(|e| e.contains("mail fetch"))
+            .unwrap_or(false),
+        "mail error recorded: {:?}",
+        report.mail_error
+    );
+    assert_eq!(report.calendar_error, None);
+    assert_eq!(report.contacts_error, None);
     let conn = open_db(&dir);
-    assert_eq!(mark(&conn), None, "no mark after a failed run");
+    assert_eq!(mark(&conn), None, "no mark after a partial run");
     assert_eq!(
         count(&conn, "SELECT COUNT(*) FROM source_payloads"),
-        0,
-        "the mail leg failed first, so nothing synced"
+        2,
+        "calendar + contacts synced; only mail is missing"
     );
 
     mail.set_fail(false);
     let report = run_first_boot_hot_sync(&state).expect("retry runs");
     assert!(!report.already_done);
+    assert!(report.all_succeeded());
     assert_eq!(report.mail_synced, 2);
+    // Calendar + contacts were already synced on the
+    // first run, so the retry records nothing new
+    // for them (idempotent skip).
+    assert_eq!(report.calendar_synced, 0);
+    assert_eq!(report.contacts_synced, 0);
     let conn = open_db(&dir);
     assert_eq!(mark(&conn), Some("1".to_string()));
+    assert_eq!(
+        count(&conn, "SELECT COUNT(*) FROM source_payloads"),
+        4,
+        "mail 2 + calendar 1 + contacts 1 after retry"
+    );
 }

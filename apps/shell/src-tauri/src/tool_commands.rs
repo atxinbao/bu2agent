@@ -15,6 +15,13 @@
 //! confirm before they call, so they normally pass "approve"
 //! and never see this marker; it exists for parity with the
 //! HTTP clients, which throw ApprovalPendingError on "ask".
+//!
+//! Commitments confirm refusals use the same device, one
+//! marker string, `commitments_error:<status>:<error_code>:<approval_id>`
+//! (empty segments when the gateway names no code or approval),
+//! so the TS invoke client can throw the same CommitmentsError
+//! the HTTP client throws for a 409 `approval_rejected` /
+//! `edge_not_candidate` or a 404 `edge_not_found`.
 
 use std::collections::HashMap;
 
@@ -69,6 +76,12 @@ use agent_desktop::location_client::{DeviceLocationRow, LocationClient, ShellFix
 use agent_desktop::calendar_client::{
     CalendarClient, CalendarEvent, CreateCalendarEventInput, CreatedCalendarEventRow,
 };
+use agent_desktop::search_client::{SearchClient, SearchEnvelope, SearchParams};
+use agent_desktop::commitments_client::{
+    CommitmentsClient, CommitmentsEnvelope, ConfirmError, ConfirmResult, ListCommitmentsParams,
+};
+use agent_desktop::mcp_client::{McpClient, McpSummary};
+use agent_desktop::entities_client::{EntitiesClient, EntitiesEnvelope, ListEntitiesParams};
 use agent_desktop::notes_client::{
     AppendNoteInput, CreateNoteInput, NoteDeleteResponse, NoteRow, NoteSyncResult, NotesClient,
 };
@@ -1906,6 +1919,102 @@ pub fn calendar_create(
             idempotency_key,
             tool_call_id,
         })
+        .map_err(agent_err_string)
+}
+
+// --- R4 war-room surface (R4 W1 fix, Q-W1-04 (a)) ---
+//
+// The search / commitments / mcp / entities views used to
+// fetch the gateway over plain HTTP at a hardcoded 3001,
+// which is dead when the shell attached to an isolated
+// gateway on another port (window round r1: the status
+// line said `gateway: ok (端口 3106)` while every card
+// fetch went nowhere). These five commands route the
+// same four surfaces through the Rust clients built
+// against the shell-resolved endpoint, the way every
+// other view already does.
+
+fn search_client() -> Result<SearchClient, String> {
+    SearchClient::new(&crate::gateway_endpoint::base_url()).map_err(|e| err_string(&e))
+}
+
+fn commitments_client() -> Result<CommitmentsClient, String> {
+    CommitmentsClient::new(&crate::gateway_endpoint::base_url()).map_err(|e| err_string(&e))
+}
+
+fn mcp_client() -> Result<McpClient, String> {
+    McpClient::new(&crate::gateway_endpoint::base_url()).map_err(|e| err_string(&e))
+}
+
+fn entities_client() -> Result<EntitiesClient, String> {
+    EntitiesClient::new(&crate::gateway_endpoint::base_url()).map_err(|e| err_string(&e))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn search_query(
+    q: String,
+    limit: Option<u32>,
+    offset: Option<u32>,
+    source: Option<String>,
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
+) -> Result<SearchEnvelope, String> {
+    search_client()?
+        .search(&SearchParams {
+            q,
+            limit,
+            offset,
+            source,
+            from_ms,
+            to_ms,
+        })
+        .map_err(agent_err_string)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn commitments_list(
+    status: Option<String>,
+    overdue: Option<i64>,
+    limit: Option<u32>,
+    offset: Option<u32>,
+) -> Result<CommitmentsEnvelope, String> {
+    commitments_client()?
+        .list(&ListCommitmentsParams {
+            status,
+            overdue,
+            limit,
+            offset,
+        })
+        .map_err(agent_err_string)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn commitments_confirm(edge_id: String) -> Result<ConfirmResult, String> {
+    match commitments_client()?.confirm(&edge_id) {
+        Ok(result) => Ok(result),
+        Err(ConfirmError::Conflict(conflict)) => Err(format!(
+            "commitments_error:{}:{}:{}",
+            conflict.status,
+            conflict.error_code.as_deref().unwrap_or(""),
+            conflict.approval_id.as_deref().unwrap_or(""),
+        )),
+        Err(ConfirmError::Transport(error)) => Err(agent_err_string(error)),
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn mcp_summary() -> Result<McpSummary, String> {
+    mcp_client()?.summary().map_err(agent_err_string)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn entities_list(
+    q: Option<String>,
+    limit: Option<u32>,
+    offset: Option<u32>,
+) -> Result<EntitiesEnvelope, String> {
+    entities_client()?
+        .list(&ListEntitiesParams { q, limit, offset })
         .map_err(agent_err_string)
 }
 
