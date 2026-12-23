@@ -121,12 +121,18 @@ jobs:
         run: cargo build -q -p mock-gateway
       # The shell build script checks externalBin even for cargo
       # test, so the sidecar must exist before the tests compile.
+      # R4 added binaries/bu2-mcp-server to externalBin; it must
+      # be placed too, or the build script fails with
+      # `resource path 'binaries/bu2-mcp-server-<triple>' doesn't
+      # exist` (CI #207 shell job, 2026-12-22).
       - name: Place gateway sidecar for shell build
         run: |
           cargo build --release -q -p mock-gateway
+          cargo build --release -q -p bu2-mcp --bin bu2-mcp-server
           mkdir -p apps/shell/src-tauri/binaries
           TRIPLE="$(rustc --print host-tuple)"
           cp target/release/mock-gateway "apps/shell/src-tauri/binaries/mock-gateway-$TRIPLE"
+          cp target/release/bu2-mcp-server "apps/shell/src-tauri/binaries/bu2-mcp-server-$TRIPLE"
       - name: Start throwaway mock-gateway
         run: |
           FILES_ROOT=$(mktemp -d)
