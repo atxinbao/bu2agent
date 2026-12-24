@@ -794,7 +794,7 @@ fn r4_w1_war_room_invoke_roundtrip() {
         "count": 1, "limit": 50, "offset": 0,
     });
     let confirm_pending = json!({"status": "pending", "approval_id": "approval-1", "effect_id": null, "edge_id": "edge-1", "replayed": false});
-    let mcp_summary = json!({"reads_24h": 6, "writes_24h": 5, "last_write_status": "completed", "last_write_at": 42});
+    let mcp_summary_body = json!({"reads_24h": 6, "writes_24h": 5, "last_write_status": "completed", "last_write_at": 42});
     let entities_envelope = json!({
         "entities": [{"entity_id": "e1", "display_name": "Dan", "organization": null,
             "job_title": null, "created_at": 1, "updated_at": 2, "deleted": false,
@@ -807,7 +807,7 @@ fn r4_w1_war_room_invoke_roundtrip() {
         ("GET", "/api/search?q=hello%20world&limit=50", Value::Null, 200, search_envelope.clone()),
         ("GET", "/api/commitments?status=candidate", Value::Null, 200, commitments_envelope.clone()),
         ("POST", "/api/commitments/edge-1/confirm", Value::Null, 200, confirm_pending.clone()),
-        ("GET", "/api/mcp/summary", Value::Null, 200, mcp_summary.clone()),
+        ("GET", "/api/mcp/summary", Value::Null, 200, mcp_summary_body.clone()),
         ("GET", "/api/entities?q=dan", Value::Null, 200, entities_envelope.clone()),
         ("POST", "/api/commitments/edge-2/confirm", Value::Null, 409, confirm_rejected.clone()),
     ];
@@ -915,7 +915,7 @@ fn r4_w1_war_room_invoke_roundtrip() {
         invoke("commitments_confirm", json!({"edge_id": "edge-1"})),
         confirm_pending
     );
-    assert_eq!(invoke("mcp_summary", json!({})), mcp_summary);
+    assert_eq!(invoke("mcp_summary", json!({})), mcp_summary_body);
     assert_eq!(
         invoke("entities_list", json!({"q": "dan", "limit": null, "offset": null})),
         entities_envelope
