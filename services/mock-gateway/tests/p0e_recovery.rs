@@ -845,6 +845,19 @@ async fn wait_health(url: &str) {
 }
 
 fn spawn_gateway(bin: &str, dir: &std::path::Path, port: u16) -> std::process::Child {
+    // The clean-shutdown test asserts on the gateway's exit
+    // within a deadline, so its output goes to files in the
+    // temp dir instead of /dev/null: on a shutdown timeout
+    // `wait_child` dumps them, which is the only way to
+    // locate the stuck step (a bare timeout cannot be
+    // diagnosed). The restart spawn reuses the same dir and
+    // truncates these files — safe, because the first
+    // gateway has already exited by then (a timeout panics
+    // before any restart).
+    let stdout_log = std::fs::File::create(dir.join("gateway-stdout.log"))
+        .expect("gateway stdout log");
+    let stderr_log = std::fs::File::create(dir.join("gateway-stderr.log"))
+        .expect("gateway stderr log");
     std::process::Command::new(bin)
         .arg("--mock-chat")
         .env("MOCK_GATEWAY_ADDR", format!("127.0.0.1:{port}"))
@@ -853,22 +866,69 @@ fn spawn_gateway(bin: &str, dir: &std::path::Path, port: u16) -> std::process::C
         .env("MOCK_EXECUTIONS_PATH", dir.join("executions.jsonl"))
         .env("MOCK_EFFECTS_PATH", dir.join("effects.jsonl"))
         .env("MOCK_SQLITE_PATH", dir.join("gateway.sqlite3"))
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stdout(stdout_log)
+        .stderr(stderr_log)
         .spawn()
         .expect("spawn gateway")
 }
 
+/// Print the last lines of the gateway logs captured by
+/// `spawn_gateway`. Called only on the shutdown-timeout
+/// path, where the logs are the only evidence of which
+/// shutdown step stuck.
 #[cfg(unix)]
-fn wait_child(mut child: std::process::Child, secs: u64) -> std::process::ExitStatus {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let status = child.wait().expect("wait child");
-        let _ = tx.send(status);
-    });
-    match rx.recv_timeout(Duration::from_secs(secs)) {
-        Ok(status) => status,
-        Err(_) => panic!("gateway did not exit within {secs}s of the signal"),
+fn dump_gateway_logs(dir: &std::path::Path) {
+    for (label, name) in [
+        ("stdout", "gateway-stdout.log"),
+        ("stderr", "gateway-stderr.log"),
+    ] {
+        let path = dir.join(name);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let lines: Vec<&str> = text.lines().collect();
+                let start = lines.len().saturating_sub(120);
+                eprintln!(
+                    "--- gateway {label} ({path:?}, last {} lines) ---",
+                    lines.len() - start
+                );
+                for line in &lines[start..] {
+                    eprintln!("{line}");
+                }
+                eprintln!("--- end gateway {label} ---");
+            }
+            Err(detail) => {
+                eprintln!("(gateway {label} log unreadable at {path:?}: {detail})")
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn wait_child(
+    mut child: std::process::Child,
+    dir: &std::path::Path,
+    secs: u64,
+) -> std::process::ExitStatus {
+    // Poll with `try_wait` (instead of a waiter thread) so
+    // the child handle stays here: on timeout the gateway
+    // is killed and reaped first, then its captured logs
+    // are dumped before panicking — otherwise a hung
+    // gateway would linger past the test.
+    let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    dump_gateway_logs(dir);
+                    panic!("gateway did not exit within {secs}s of the signal");
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(detail) => panic!("wait child failed: {detail}"),
+        }
     }
 }
 
@@ -950,7 +1010,7 @@ async fn p0e_binary_clean_shutdown_ends_workers_and_loses_assignments() {
         .status()
         .expect("send SIGINT");
     assert!(sigint.success());
-    let status = wait_child(child, 15);
+    let status = wait_child(child, &dir, 15);
     assert!(status.success(), "clean shutdown exits 0, got {status}");
     // Before any restart: every worker ended cleanly, the
     // assignment lost — the shutdown converged on its own.
