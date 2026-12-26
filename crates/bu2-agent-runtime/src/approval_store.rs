@@ -144,6 +144,53 @@ pub fn next_id_number(records: &[ApprovalFileRecord]) -> u64 {
         .map_or(1, |max| max + 1)
 }
 
+// ---------------------------------------------------------------------------
+// R0: the two governance types below moved here verbatim from
+// services/mock-gateway (zero behavior change):
+//   * `CommandSpec` — from server.rs (P3-C §7 resolved Worker command);
+//   * `ApprovalBinding` + `binding_ref_matches` — from loop_engine.rs.
+// `server.rs` and `loop_engine.rs` re-export them, so
+// `crate::server::CommandSpec` and
+// `crate::loop_engine::{ApprovalBinding, binding_ref_matches}` keep working.
+// The move is required: approval_store's `ApprovalRecord` references both
+// types, and the crate boundary cannot carry them.
+
+/// P3-C (§7): the resolved Worker command an approval
+/// authorizes. `argv_sha256` commits the exact argv (the
+/// commit message is inside it, hashed, never plaintext);
+/// `cwd` and `timeout_ms` are part of the binding too — the
+/// run route recomputes all three from the resolved command
+/// and rejects a presented spec that does not match.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandSpec {
+    pub argv_template: String,
+    pub argv_sha256: String,
+    pub cwd: String,
+    pub timeout_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApprovalBinding {
+    pub loop_id: String,
+    pub call_id: usize,
+    pub tool: String,
+    /// Phase 2 (Q5): kept on the wire for client compatibility
+    /// (the desktop loop view requires this field), but no longer
+    /// a security input: the gate checks the (loop_id, call_id,
+    /// tool) reference triple plus the unified operation digest
+    /// stored on the approval record. The value carried here is
+    /// that same unified digest.
+    pub args_sha256: String,
+}
+
+/// Reference part of a loop binding: the (loop_id, call_id, tool)
+/// triple that identifies which call an approval authorizes. The
+/// parameters are bound separately by the operation digest, so a
+/// binding comparison must never again depend on `args_sha256`.
+pub fn binding_ref_matches(a: &ApprovalBinding, b: &ApprovalBinding) -> bool {
+    a.loop_id == b.loop_id && a.call_id == b.call_id && a.tool == b.tool
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,51 +263,4 @@ mod tests {
         assert_eq!(next_id_number(&records), 8);
         assert_eq!(next_id_number(&[]), 1);
     }
-}
-
-// ---------------------------------------------------------------------------
-// R0: the two governance types below moved here verbatim from
-// services/mock-gateway (zero behavior change):
-//   * `CommandSpec` — from server.rs (P3-C §7 resolved Worker command);
-//   * `ApprovalBinding` + `binding_ref_matches` — from loop_engine.rs.
-// `server.rs` and `loop_engine.rs` re-export them, so
-// `crate::server::CommandSpec` and
-// `crate::loop_engine::{ApprovalBinding, binding_ref_matches}` keep working.
-// The move is required: approval_store's `ApprovalRecord` references both
-// types, and the crate boundary cannot carry them.
-
-/// P3-C (§7): the resolved Worker command an approval
-/// authorizes. `argv_sha256` commits the exact argv (the
-/// commit message is inside it, hashed, never plaintext);
-/// `cwd` and `timeout_ms` are part of the binding too — the
-/// run route recomputes all three from the resolved command
-/// and rejects a presented spec that does not match.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommandSpec {
-    pub argv_template: String,
-    pub argv_sha256: String,
-    pub cwd: String,
-    pub timeout_ms: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ApprovalBinding {
-    pub loop_id: String,
-    pub call_id: usize,
-    pub tool: String,
-    /// Phase 2 (Q5): kept on the wire for client compatibility
-    /// (the desktop loop view requires this field), but no longer
-    /// a security input: the gate checks the (loop_id, call_id,
-    /// tool) reference triple plus the unified operation digest
-    /// stored on the approval record. The value carried here is
-    /// that same unified digest.
-    pub args_sha256: String,
-}
-
-/// Reference part of a loop binding: the (loop_id, call_id, tool)
-/// triple that identifies which call an approval authorizes. The
-/// parameters are bound separately by the operation digest, so a
-/// binding comparison must never again depend on `args_sha256`.
-pub fn binding_ref_matches(a: &ApprovalBinding, b: &ApprovalBinding) -> bool {
-    a.loop_id == b.loop_id && a.call_id == b.call_id && a.tool == b.tool
 }
