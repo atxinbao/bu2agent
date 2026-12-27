@@ -215,90 +215,6 @@ pub(crate) async fn model_set(
     Json(model_view(&state)).into_response()
 }
 
-#[cfg(test)]
-mod model_merge_tests {
-    use super::*;
-    use crate::deepseek::DeepSeekConfig;
-    use crate::server::merge_staged_config;
-
-    fn running() -> DeepSeekConfig {
-        DeepSeekConfig {
-            base_url: "https://api.deepseek.com".to_string(),
-            model: "deepseek-flash".to_string(),
-        }
-    }
-
-    fn staged() -> StagedModel {
-        StagedModel {
-            model: Some("deepseek-chat".to_string()),
-            base_url: Some("https://staged.example.com".to_string()),
-            planner_model: None,
-            executor_model: None,
-            updated_ms: 1,
-        }
-    }
-
-    #[test]
-    fn merge_applies_staged_without_env() {
-        let merged = merge_staged_config(running(), &Some(staged()), None, None);
-        assert_eq!(merged.model, "deepseek-chat");
-        assert_eq!(merged.base_url, "https://staged.example.com");
-    }
-
-    #[test]
-    fn merge_env_wins_over_staged() {
-        // The caller (from_env) already put the
-        // env values into config; merge only decides whether
-        // staged may override. With env present, staged is
-        // ignored and the env-carrying config stands.
-        let mut env_config = running();
-        env_config.model = "deepseek-reasoner".to_string();
-        env_config.base_url = "https://env.example.com".to_string();
-        let merged = merge_staged_config(
-            env_config,
-            &Some(staged()),
-            Some("deepseek-reasoner".to_string()),
-            Some("https://env.example.com".to_string()),
-        );
-        assert_eq!(merged.model, "deepseek-reasoner");
-        assert_eq!(merged.base_url, "https://env.example.com");
-    }
-
-    #[test]
-    fn merge_partial_staged_only_touches_set_fields() {
-        let partial = StagedModel {
-            model: Some("deepseek-chat".to_string()),
-            base_url: None,
-            planner_model: None,
-            executor_model: None,
-            updated_ms: 1,
-        };
-        let merged = merge_staged_config(running(), &Some(partial), None, None);
-        assert_eq!(merged.model, "deepseek-chat");
-        assert_eq!(merged.base_url, "https://api.deepseek.com");
-    }
-
-    #[test]
-    fn restart_needed_env_shadow_is_dormant_not_pending() {
-        let run = running();
-        let stage = staged();
-        assert!(model_restart_needed(&run, &stage, None, None));
-        // After a restart that applied staged, running == staged.
-        let mut applied = run.clone();
-        applied.model = "deepseek-chat".to_string();
-        applied.base_url = "https://staged.example.com".to_string();
-        assert!(!model_restart_needed(&applied, &stage, None, None));
-        // With env overrides explaining both differences, the
-        // staged values are dormant, not pending.
-        assert!(!model_restart_needed(
-            &run,
-            &stage,
-            Some("deepseek-reasoner"),
-            Some("https://env.example.com")
-        ));
-    }
-}
-
 // --- Config surface (Task 14, GET only) ---
 //
 // GET /config reports gateway facts, read-only. PATCH is
@@ -441,4 +357,88 @@ pub(crate) async fn spaces_delete(
         return Json(updated).into_response();
     }
     Json(space.clone()).into_response()
+}
+
+#[cfg(test)]
+mod model_merge_tests {
+    use super::*;
+    use crate::deepseek::DeepSeekConfig;
+    use crate::server::merge_staged_config;
+
+    fn running() -> DeepSeekConfig {
+        DeepSeekConfig {
+            base_url: "https://api.deepseek.com".to_string(),
+            model: "deepseek-flash".to_string(),
+        }
+    }
+
+    fn staged() -> StagedModel {
+        StagedModel {
+            model: Some("deepseek-chat".to_string()),
+            base_url: Some("https://staged.example.com".to_string()),
+            planner_model: None,
+            executor_model: None,
+            updated_ms: 1,
+        }
+    }
+
+    #[test]
+    fn merge_applies_staged_without_env() {
+        let merged = merge_staged_config(running(), &Some(staged()), None, None);
+        assert_eq!(merged.model, "deepseek-chat");
+        assert_eq!(merged.base_url, "https://staged.example.com");
+    }
+
+    #[test]
+    fn merge_env_wins_over_staged() {
+        // The caller (from_env) already put the
+        // env values into config; merge only decides whether
+        // staged may override. With env present, staged is
+        // ignored and the env-carrying config stands.
+        let mut env_config = running();
+        env_config.model = "deepseek-reasoner".to_string();
+        env_config.base_url = "https://env.example.com".to_string();
+        let merged = merge_staged_config(
+            env_config,
+            &Some(staged()),
+            Some("deepseek-reasoner".to_string()),
+            Some("https://env.example.com".to_string()),
+        );
+        assert_eq!(merged.model, "deepseek-reasoner");
+        assert_eq!(merged.base_url, "https://env.example.com");
+    }
+
+    #[test]
+    fn merge_partial_staged_only_touches_set_fields() {
+        let partial = StagedModel {
+            model: Some("deepseek-chat".to_string()),
+            base_url: None,
+            planner_model: None,
+            executor_model: None,
+            updated_ms: 1,
+        };
+        let merged = merge_staged_config(running(), &Some(partial), None, None);
+        assert_eq!(merged.model, "deepseek-chat");
+        assert_eq!(merged.base_url, "https://api.deepseek.com");
+    }
+
+    #[test]
+    fn restart_needed_env_shadow_is_dormant_not_pending() {
+        let run = running();
+        let stage = staged();
+        assert!(model_restart_needed(&run, &stage, None, None));
+        // After a restart that applied staged, running == staged.
+        let mut applied = run.clone();
+        applied.model = "deepseek-chat".to_string();
+        applied.base_url = "https://staged.example.com".to_string();
+        assert!(!model_restart_needed(&applied, &stage, None, None));
+        // With env overrides explaining both differences, the
+        // staged values are dormant, not pending.
+        assert!(!model_restart_needed(
+            &run,
+            &stage,
+            Some("deepseek-reasoner"),
+            Some("https://env.example.com")
+        ));
+    }
 }
