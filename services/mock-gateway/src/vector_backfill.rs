@@ -283,6 +283,20 @@ async fn run_vector_backfill_loop(state: AppState) {
 /// successful sync, and by `POST
 /// /api/search/vector-backfill`.
 pub fn spawn_vector_backfill(state: &AppState) {
+    spawn_vector_backfill_on(&tokio::runtime::Handle::current(), state);
+}
+
+/// Same as `spawn_vector_backfill`, but spawns on
+/// an explicit runtime handle so callers without a
+/// runtime context can wake the backfill — the
+/// first-boot hot sync runs on a detached OS
+/// thread (p0e: the runtime drop must not wait
+/// for it), so it passes the handle captured at
+/// spawn time instead of `tokio::spawn`.
+pub fn spawn_vector_backfill_on(
+    handle: &tokio::runtime::Handle,
+    state: &AppState,
+) {
     if state.embedder.lock().expect("embedder lock").is_none() {
         return;
     }
@@ -297,7 +311,7 @@ pub fn spawn_vector_backfill(state: &AppState) {
         *running = true;
     }
     let owned = state.clone();
-    tokio::spawn(async move {
+    handle.spawn(async move {
         run_vector_backfill_loop(owned).await;
     });
 }

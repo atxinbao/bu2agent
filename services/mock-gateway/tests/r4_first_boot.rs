@@ -400,7 +400,7 @@ fn r4_first_boot_hot_sync_warms_three_sources() {
     let (mail, calendar, contacts) = seeds();
     let state = build_state(&dir, mail, calendar, contacts);
 
-    let report = run_first_boot_hot_sync(&state).expect("hot sync runs");
+    let report = run_first_boot_hot_sync(&state, None).expect("hot sync runs");
     assert!(!report.already_done);
     assert_eq!(report.mail_synced, 2, "both seeded mails sync");
     assert_eq!(report.calendar_synced, 1, "the seeded event syncs");
@@ -487,7 +487,7 @@ fn r4_first_boot_hot_sync_warms_three_sources() {
 
     // Second run: already done, nothing re-syncs,
     // cursors and edges unchanged.
-    let report2 = run_first_boot_hot_sync(&state).expect("second run");
+    let report2 = run_first_boot_hot_sync(&state, None).expect("second run");
     assert!(report2.already_done);
     assert_eq!(report2.mail_synced, 0);
     assert_eq!(report2.calendar_synced, 0);
@@ -518,7 +518,7 @@ fn r4_first_boot_hot_sync_retries_after_failure() {
     mail.set_fail(true);
     let state = build_state(&dir, mail.clone(), calendar, contacts);
 
-    let report = run_first_boot_hot_sync(&state).expect("a failed leg still returns Ok");
+    let report = run_first_boot_hot_sync(&state, None).expect("a failed leg still returns Ok");
     assert!(!report.already_done);
     assert!(!report.all_succeeded(), "mail failed, so not all legs succeeded");
     assert_eq!(report.mail_synced, 0, "the failed mail leg synced nothing");
@@ -544,7 +544,7 @@ fn r4_first_boot_hot_sync_retries_after_failure() {
     );
 
     mail.set_fail(false);
-    let report = run_first_boot_hot_sync(&state).expect("retry runs");
+    let report = run_first_boot_hot_sync(&state, None).expect("retry runs");
     assert!(!report.already_done);
     assert!(report.all_succeeded());
     assert_eq!(report.mail_synced, 2);

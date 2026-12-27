@@ -24,12 +24,20 @@
 //! rows are skipped, cursors only advance on change).
 //!
 //! The spawn is fire-and-forget from `main.rs`: the
-//! sync runs on a background task and never blocks
+//! sync runs on a background thread and never blocks
 //! startup; a failure only logs (the mark stays
 //! unset, so the next start retries). The fetch calls
 //! are blocking (AppleScript, like the manual routes)
-//! and run on a runtime worker thread — the same
-//! practice the route handlers use today.
+//! and run on a DETACHED OS thread, not a runtime
+//! worker — p0e (CI #210–#213, 5/5 on macOS): the
+//! tokio runtime drop joins worker threads blocked
+//! in synchronous calls, so a sync still running at
+//! SIGINT held the process past the 15 s shutdown
+//! deadline. A detached thread does not hold process
+//! exit: quitting mid-sync is safe by design (each
+//! leg is its own transaction, the mark is only set
+//! when all three succeed, and the next start
+//! retries the whole sync).
 
 use rusqlite::params;
 use rusqlite::OptionalExtension;
@@ -109,8 +117,17 @@ impl FirstBootHotSyncReport {
 /// committed stay committed — they are idempotent on
 /// re-run. `Err` is reserved for preconditions and
 /// DB errors (SQLite mode, the mark read/write).
+/// `rt` is the runtime handle the backfill wake
+/// spawns on, if the caller has one: the sync runs
+/// on a detached OS thread (no runtime context
+/// there), so the production spawn passes the
+/// handle captured at spawn time; callers without
+/// a runtime pass `None` and the wake is skipped
+/// (best-effort either way — the backfill is also
+/// a no-op without a loaded model).
 pub fn run_first_boot_hot_sync(
     state: &AppState,
+    rt: Option<&tokio::runtime::Handle>,
 ) -> Result<FirstBootHotSyncReport, String> {
     let Some(sqlite) = &state.sqlite else {
         return Err("first-boot hot sync needs SQLite mode".to_string());
@@ -224,7 +241,9 @@ pub fn run_first_boot_hot_sync(
             let mut conn = sqlite.lock().expect("sqlite lock");
             mark_first_boot_hot_sync_done(&mut conn)?;
         }
-        crate::vector_backfill::spawn_vector_backfill(state);
+        if let Some(rt) = rt {
+            crate::vector_backfill::spawn_vector_backfill_on(rt, state);
+        }
     }
     Ok(FirstBootHotSyncReport {
         already_done: false,
@@ -237,15 +256,26 @@ pub fn run_first_boot_hot_sync(
     })
 }
 
-/// Spawn the first-boot hot sync as a background task
-/// (called from `main.rs` next to the search / vector
-/// backfill spawns). Never blocks startup, never
-/// panics: a partial run only logs — the mark stays
-/// unset and the next start retries.
+/// Spawn the first-boot hot sync as a background
+/// thread (called from `main.rs` next to the search /
+/// vector backfill spawns). Never blocks startup,
+/// never panics: a partial run only logs — the mark
+/// stays unset and the next start retries. The sync
+/// runs on a detached OS thread, not a tokio task:
+/// p0e proved the runtime drop waits for worker
+/// threads blocked in synchronous calls (the
+/// AppleScript fetch), so a tokio-spawned sync still
+/// running at SIGINT held process exit past the 15 s
+/// deadline. A detached thread does not hold exit.
+/// The runtime handle is captured here (inside the
+/// runtime context) so the sync can still wake the
+/// vector backfill when it succeeds.
 pub fn spawn_first_boot_hot_sync(state: &AppState) {
     let owned = state.clone();
-    tokio::spawn(async move {
-        match run_first_boot_hot_sync(&owned) {
+    let handle = tokio::runtime::Handle::current();
+    if let Err(detail) = std::thread::Builder::new()
+        .name("first-boot-hot-sync".to_string())
+        .spawn(move || match run_first_boot_hot_sync(&owned, Some(&handle)) {
             Ok(report) if report.already_done => {}
             Ok(report) if report.all_succeeded() => {
                 eprintln!(
@@ -262,6 +292,132 @@ pub fn spawn_first_boot_hot_sync(state: &AppState) {
             Err(detail) => {
                 eprintln!("[first-boot] hot sync failed: {detail} (retries on next start)");
             }
+        })
+    {
+        eprintln!(
+            "[first-boot] hot sync thread spawn failed: {detail} (retries on next start)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mail_source::{
+        AttachmentData, MailError, MailSource, MailboxInfo, MessageView, SentMessage,
+        SetupInfo, ThreadView,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    /// A mail source whose `threads()` blocks for 15 s,
+    /// standing in for the AppleScript fetch that blocks
+    /// on macOS CI. Every other call fails fast. The
+    /// `started` flag lets the test wait until the sync
+    /// is provably inside the blocking call before it
+    /// drops the runtime — otherwise the test could
+    /// pass vacuously by dropping before the sync
+    /// started.
+    struct BlockingMailSource {
+        started: Arc<AtomicBool>,
+    }
+
+    impl MailSource for BlockingMailSource {
+        fn mailbox(&self) -> Result<MailboxInfo, MailError> {
+            Err(MailError::Unavailable("test fake".to_string()))
         }
-    });
+
+        fn setup(&self) -> Result<SetupInfo, MailError> {
+            Err(MailError::Unavailable("test fake".to_string()))
+        }
+
+        fn threads(
+            &self,
+            _limit: usize,
+            _offset: usize,
+        ) -> Result<Vec<ThreadView>, MailError> {
+            self.started.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_secs(15));
+            Ok(Vec::new())
+        }
+
+        fn thread(&self, _thread_id: &str) -> Result<ThreadView, MailError> {
+            Err(MailError::Unavailable("test fake".to_string()))
+        }
+
+        fn message(&self, _message_id: &str) -> Result<MessageView, MailError> {
+            Err(MailError::Unavailable("test fake".to_string()))
+        }
+
+        fn attachment(
+            &self,
+            _message_id: &str,
+            _index: usize,
+        ) -> Result<AttachmentData, MailError> {
+            Err(MailError::Unavailable("test fake".to_string()))
+        }
+
+        fn send(
+            &self,
+            _to: &[String],
+            _subject: &str,
+            _body: &str,
+        ) -> Result<SentMessage, MailError> {
+            Err(MailError::Unavailable("test fake".to_string()))
+        }
+    }
+
+    /// p0e regression (CI #210–#213, 5/5 on macOS):
+    /// dropping the runtime must not wait for a
+    /// first-boot hot sync blocked in a synchronous
+    /// fetch. The sync runs on a detached OS thread,
+    /// so the drop returns at once even while the
+    /// mail leg is still sleeping. With the old
+    /// `tokio::spawn` the drop took the full 15 s
+    /// and this test failed.
+    #[test]
+    fn first_boot_hot_sync_does_not_hold_runtime_shutdown() {
+        let dir = std::env::temp_dir()
+            .join(format!("bu2agent-p0e-fix-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let started = Arc::new(AtomicBool::new(false));
+        let state = crate::server::new_state()
+            .with_sqlite_path(dir.join("gateway.sqlite3"))
+            .with_mail_source(Arc::new(BlockingMailSource {
+                started: started.clone(),
+            }));
+        state
+            .sqlite_import_and_switch()
+            .expect("sqlite import and switch");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        rt.block_on(async {
+            spawn_first_boot_hot_sync(&state);
+        });
+        // Wait until the sync is provably inside the
+        // blocking mail fetch; fail loudly if it never
+        // gets there (setup broken, not a pass).
+        let wait_started = Instant::now();
+        while !started.load(Ordering::SeqCst) {
+            assert!(
+                wait_started.elapsed() < Duration::from_secs(10),
+                "hot sync never reached the blocking mail fetch"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let drop_started = Instant::now();
+        drop(rt);
+        let elapsed = drop_started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "runtime drop waited {elapsed:?} for the blocked hot sync"
+        );
+        // The detached sync thread still holds the temp
+        // DB for the rest of its 15 s sleep; leave the
+        // dir behind — the next full-suite run cleans
+        // /tmp/bu2agent-* before it starts.
+    }
 }
