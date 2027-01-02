@@ -162,7 +162,7 @@ Effect：planned -> authorized -> started -> succeeded / failed / unknown
 | R2 | 实体对齐 + 双时态边（最小版） | 已完成（DB v27） |
 | R3 | 向量混合检索 + 模型路由（fastembed candle `bge-small-zh-v1.5` + 纯 Rust 余弦 / RRF 混合检索，后台向量回填） | 已完成（DB v28） |
 | R5 | Local MCP Server（在 R4 之前） | 已扩充至 11 工具（5 读 + 6 审批门控写）；`mcp-config-cli` 支持 `antigravity` / `claude` / `cursor`（macOS 默认注入 `MOCK_DEVICE_BACKEND=eventkit`） |
-| R4 | 战情流首页 + 全局热键（Option+Space，可重绑） | 已落地：支持设置页动态重绑/冲突提示与顶栏“快速搜索”兜底按钮 |
+| R4 | 战情流首页 + 全局热键（Option+Space，可重绑） | 已落地：支持设置页动态重绑/冲突提示与顶栏“快速搜索”兜底按钮；启动+定时静默增量同步、承诺规则 v2、工作台行内可读审批摘要已落地 |
 | R6 | 云镜像 + 移动端（另批，单独报批） | 未开始（单独报批） |
 
 Loop 白名单在 R1 加只读 `context.search`（与 `memory.read` 同等治理）。R4 首屏三张卡：会议卡 + 遗漏承诺卡 + MCP 卡。语音转 Codex/Claude Code/Cursor 的终局复用现有 ORC/task_runner/worktree_store/patch_store，不建第二引擎。一人管多组织 = 单用户多项目/业务空间（现有 `space_store`），不是企业 SaaS，不用 Cedar。

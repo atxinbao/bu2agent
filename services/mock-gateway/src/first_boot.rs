@@ -300,6 +300,268 @@ pub fn spawn_first_boot_hot_sync(state: &AppState) {
     }
 }
 
+/// Default interval between background incremental sync passes (5 min).
+pub const DEFAULT_AUTO_SYNC_INTERVAL_SECS: u64 = 300;
+
+/// Resolve the auto-sync interval from `MOCK_AUTO_SYNC_INTERVAL_SECS`.
+/// `"0"` runs only the startup pass without looping.
+pub fn auto_sync_interval() -> Option<std::time::Duration> {
+    match std::env::var("MOCK_AUTO_SYNC_INTERVAL_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        Some(0) => None,
+        Some(secs) => Some(std::time::Duration::from_secs(secs)),
+        None => Some(std::time::Duration::from_secs(DEFAULT_AUTO_SYNC_INTERVAL_SECS)),
+    }
+}
+
+/// Outcome of one silent incremental background sync pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IncrementalSyncReport {
+    pub mail_synced: usize,
+    pub calendar_synced: usize,
+    pub contacts_synced: usize,
+    pub notes_synced: usize,
+    pub mail_skipped_or_error: Option<String>,
+    pub calendar_skipped_or_error: Option<String>,
+    pub contacts_skipped_or_error: Option<String>,
+    pub notes_skipped_or_error: Option<String>,
+}
+
+impl IncrementalSyncReport {
+    pub fn total_synced(&self) -> usize {
+        self.mail_synced + self.calendar_synced + self.contacts_synced + self.notes_synced
+    }
+}
+
+fn source_disconnected(conn: &rusqlite::Connection, source_id: &str) -> bool {
+    matches!(
+        crate::sqlite_store::get_source(conn, source_id),
+        Ok(Some(row)) if row.status == "disconnected"
+    )
+}
+
+/// Run one silent incremental sync across connected sources:
+/// calendar (only when already authorized), mail, contacts, and
+/// notes folders that the user previously synced explicitly (Q-D1-6b-19).
+/// Never blocks on disconnected sources and never prompts for Calendar TCC.
+pub fn run_incremental_auto_sync(
+    state: &AppState,
+    rt: Option<&tokio::runtime::Handle>,
+) -> Result<IncrementalSyncReport, String> {
+    let Some(sqlite) = &state.sqlite else {
+        return Err("incremental auto sync needs SQLite mode".to_string());
+    };
+    if state.sqlite_mode() != StateBackend::Sqlite {
+        return Err("incremental auto sync needs SQLite mode".to_string());
+    }
+    let (cal_disc, mail_disc, contacts_disc, notes_disc, synced_folders) = {
+        let conn = sqlite.lock().expect("sqlite lock");
+        let folders: Vec<String> = conn
+            .prepare("SELECT DISTINCT folder FROM notes WHERE deleted = 0 ORDER BY folder ASC")
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| r.get::<_, String>(0))
+                    .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+            })
+            .unwrap_or_default();
+        (
+            source_disconnected(&conn, crate::calendar_store::CALENDAR_SOURCE_ID),
+            source_disconnected(&conn, crate::mail_sync::MAIL_SOURCE_ID),
+            source_disconnected(&conn, crate::contacts_sync::CONTACTS_SOURCE_ID),
+            source_disconnected(&conn, crate::notes_source::NOTES_SOURCE_ID),
+            folders,
+        )
+    };
+
+    let mut report = IncrementalSyncReport::default();
+
+    // Calendar: skip when disconnected or not yet granted FullAccess (no background prompt).
+    if cal_disc {
+        report.calendar_skipped_or_error = Some("disconnected".to_string());
+    } else if !state.calendar_backend.is_authorized_for_background_sync() {
+        report.calendar_skipped_or_error = Some("not_authorized".to_string());
+    } else {
+        match state.calendar_backend.list_events() {
+            Ok(events) => {
+                let mut conn = sqlite.lock().expect("sqlite lock");
+                match crate::calendar_store::record_calendar_sync(
+                    &mut conn,
+                    &events,
+                    crate::calendar_store::CALENDAR_SOURCE_ID,
+                    &state.origin_device_id,
+                ) {
+                    Ok(res) => report.calendar_synced = res.synced_count,
+                    Err(e) => report.calendar_skipped_or_error = Some(e),
+                }
+            }
+            Err(e) => report.calendar_skipped_or_error = Some(format!("{e:?}")),
+        }
+    }
+
+    // Mail: AppleScript source checks pgrep first so closed Mail.app never auto-launches.
+    if mail_disc {
+        report.mail_skipped_or_error = Some("disconnected".to_string());
+    } else {
+        match crate::mail_sync::fetch_window(state.mail_source.as_ref()) {
+            Ok(messages) => {
+                let owner_email = state
+                    .mail_source
+                    .mailbox()
+                    .ok()
+                    .and_then(|info| info.address);
+                let mut conn = sqlite.lock().expect("sqlite lock");
+                match crate::mail_sync::record_sync(
+                    &mut conn,
+                    &messages,
+                    crate::mail_sync::MAIL_SOURCE_ID,
+                    &state.origin_device_id,
+                    owner_email.as_deref(),
+                ) {
+                    Ok(res) => report.mail_synced = res.synced_count,
+                    Err(e) => report.mail_skipped_or_error = Some(e),
+                }
+            }
+            Err(e) => report.mail_skipped_or_error = Some(format!("{e:?}")),
+        }
+    }
+
+    // Contacts: AppleScript source checks pgrep first so closed Contacts.app never auto-launches.
+    if contacts_disc {
+        report.contacts_skipped_or_error = Some("disconnected".to_string());
+    } else {
+        match state.contacts_source.contacts(usize::MAX, 0) {
+            Ok(contacts) => {
+                let mut conn = sqlite.lock().expect("sqlite lock");
+                match crate::contacts_sync::record_sync(
+                    &mut conn,
+                    &contacts,
+                    crate::contacts_sync::CONTACTS_SOURCE_ID,
+                    &state.origin_device_id,
+                ) {
+                    Ok(res) => report.contacts_synced = res.synced_count,
+                    Err(e) => report.contacts_skipped_or_error = Some(e),
+                }
+            }
+            Err(e) => report.contacts_skipped_or_error = Some(format!("{e:?}")),
+        }
+    }
+
+    // Notes: only re-sync folders the user already synced explicitly (never scan all folders).
+    if notes_disc {
+        report.notes_skipped_or_error = Some("disconnected".to_string());
+    } else if !synced_folders.is_empty() {
+        for folder in &synced_folders {
+            match state.notes_source.list_notes(folder) {
+                Ok(notes) => {
+                    let mut conn = sqlite.lock().expect("sqlite lock");
+                    match crate::notes_sync::record_sync(
+                        &mut conn,
+                        &notes,
+                        folder,
+                        &state.origin_device_id,
+                    ) {
+                        Ok(res) => report.notes_synced += res.synced_count,
+                        Err(e) => {
+                            report.notes_skipped_or_error = Some(e);
+                            break;
+                        }
+                    }
+                }
+                Err(crate::notes_source::NotesError::NotRunning) => {
+                    report.notes_skipped_or_error = Some("not_running".to_string());
+                    break;
+                }
+                Err(e) => {
+                    report.notes_skipped_or_error = Some(format!("{e:?}"));
+                    break;
+                }
+            }
+        }
+    }
+
+    if report.total_synced() > 0 {
+        if let Some(rt) = rt {
+            crate::vector_backfill::spawn_vector_backfill_on(rt, state);
+        }
+    }
+    Ok(report)
+}
+
+/// Spawn the startup sync (first-boot hot sync or immediate incremental sync)
+/// followed by periodic incremental syncs on a detached OS thread (p0e rule:
+/// never occupy tokio workers across shutdown).
+pub fn spawn_background_auto_sync(state: &AppState) {
+    let owned = state.clone();
+    let handle = tokio::runtime::Handle::current();
+    let interval = auto_sync_interval();
+    if let Err(detail) = std::thread::Builder::new()
+        .name("background-auto-sync".to_string())
+        .spawn(move || {
+            let done = owned
+                .sqlite
+                .as_ref()
+                .map(|sq| {
+                    let conn = sq.lock().expect("sqlite lock");
+                    first_boot_hot_sync_done(&conn).unwrap_or(false)
+                })
+                .unwrap_or(false);
+            if !done {
+                match run_first_boot_hot_sync(&owned, Some(&handle)) {
+                    Ok(report) if report.already_done => {}
+                    Ok(report) if report.all_succeeded() => {
+                        eprintln!(
+                            "[first-boot] hot sync done: mail={} calendar={} contacts={}",
+                            report.mail_synced, report.calendar_synced, report.contacts_synced
+                        );
+                    }
+                    Ok(report) => {
+                        eprintln!(
+                            "[first-boot] hot sync partial: mail={} calendar={} contacts={} (retries on next start)",
+                            report.mail_synced, report.calendar_synced, report.contacts_synced
+                        );
+                    }
+                    Err(detail) => {
+                        eprintln!("[first-boot] hot sync failed: {detail} (retries on next start)");
+                    }
+                }
+            } else if let Ok(report) = run_incremental_auto_sync(&owned, Some(&handle)) {
+                if report.total_synced() > 0 {
+                    eprintln!(
+                        "[auto-sync] startup sync: mail={} calendar={} contacts={} notes={}",
+                        report.mail_synced,
+                        report.calendar_synced,
+                        report.contacts_synced,
+                        report.notes_synced
+                    );
+                }
+            }
+            if let Some(interval) = interval {
+                loop {
+                    std::thread::sleep(interval);
+                    match run_incremental_auto_sync(&owned, Some(&handle)) {
+                        Ok(report) if report.total_synced() > 0 => {
+                            eprintln!(
+                                "[auto-sync] periodic sync: mail={} calendar={} contacts={} notes={}",
+                                report.mail_synced,
+                                report.calendar_synced,
+                                report.contacts_synced,
+                                report.notes_synced
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(detail) => {
+                            eprintln!("[auto-sync] periodic sync failed: {detail}");
+                        }
+                    }
+                }
+            }
+        })
+    {
+        eprintln!("[auto-sync] thread spawn failed: {detail}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

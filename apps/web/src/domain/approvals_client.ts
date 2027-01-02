@@ -99,11 +99,99 @@ function toRow(server: ServerApprovalView): ApprovalView {
   };
 }
 
-function toEditable(server: ServerEditableMessage): EditableMessage {
+export function toEditable(server: ServerEditableMessage): EditableMessage {
   return {
     approvalId: server.approval_id,
     message: server.message,
     editable: server.editable,
+  };
+}
+
+const TOOL_LABELS: Record<string, string> = {
+  "reminders.create": "创建提醒",
+  "reminders.set_completed": "完成提醒",
+  "calendar.create": "创建日程",
+  "memory.save": "保存记忆",
+  "memory.deactivate": "停用记忆",
+  "edges.confirm": "确认遗漏承诺",
+  "mail.send": "发送邮件",
+  "mail.delete": "删除邮件",
+  "imessage.send": "发送信息",
+  "notes.create": "创建备忘录",
+  "notes.append": "追加备忘录",
+  "notes.delete": "删除备忘录",
+  "contacts.create": "新建联系人",
+  "contacts.update": "更新联系人",
+  "contacts.delete": "删除联系人",
+  "fs.write": "写入文件",
+  "fs.delete": "删除文件",
+  "fs.rename": "重命名文件",
+  "fs.mkdir": "新建目录",
+  "worker.run": "执行工程命令",
+};
+
+const STATUS_LABELS: Record<string, string> = {
+  pending: "待审批",
+  approved: "已批准",
+  rejected: "已拒绝",
+  edited: "已编辑",
+};
+
+function fmtMs(ms: number): string {
+  return new Date(ms).toLocaleString("zh-CN", {
+    year: "numeric",
+    month: "numeric",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+}
+
+function summarizeMessage(row: ApprovalView): string {
+  const msg = row.message?.trim() ?? "";
+  if (!msg) {
+    return row.binding ? `${row.binding.loopId}#${row.binding.callId}` : "";
+  }
+  const cal = /^calendar\.create\s+(\S+)\s+(\d+)\.\.(\d+)(?:\s+all_day=(true|false))?(?:\s+title_len=(\d+))?$/.exec(msg);
+  if (cal) {
+    const calLabel = cal[1] === "default" ? "默认日历" : cal[1];
+    const start = Number(cal[2]);
+    const end = Number(cal[3]);
+    const parts = [`日历：${calLabel}`, `${fmtMs(start)} – ${fmtMs(end)}`];
+    if (cal[4] === "true") parts.push("全天");
+    if (cal[5]) parts.push(`标题 ${cal[5]} 字`);
+    return parts.join(" · ");
+  }
+  const remCreate = /^reminders\.create\s+\(title_len=(\d+)\)$/.exec(msg);
+  if (remCreate) return `新建提醒（标题 ${remCreate[1]} 字）`;
+  const remSet = /^reminders\.set_completed\s+(\S+)$/.exec(msg);
+  if (remSet) return `目标提醒：${remSet[1]}`;
+  const memSave = /^memory\.save\s+layer=(user|project)\s+chars=(\d+)$/.exec(msg);
+  if (memSave) return `层级：${memSave[1] === "user" ? "用户记忆" : "项目记忆"} · 共 ${memSave[2]} 字`;
+  const memDel = /^memory\.deactivate\s+(\S+)$/.exec(msg);
+  if (memDel) return `目标记忆：${memDel[1]}（墓碑停用）`;
+  const edgeConfirm = /^edges\.confirm\s+(\S+)$/.exec(msg);
+  if (edgeConfirm) return `候选承诺：${edgeConfirm[1]}`;
+  return msg;
+}
+
+export function formatApprovalSummary(row: ApprovalView): {
+  toolLabel: string;
+  statusLabel: string;
+  sourceLabel: string;
+  summary: string;
+} {
+  const sourceLabel = row.approvalId.startsWith("approval-mcp-")
+    ? "MCP"
+    : row.binding !== null
+      ? "Agent 循环"
+      : "应用内";
+  return {
+    toolLabel: TOOL_LABELS[row.tool] ?? row.tool,
+    statusLabel: STATUS_LABELS[row.status] ?? row.status,
+    sourceLabel,
+    summary: summarizeMessage(row),
   };
 }
 

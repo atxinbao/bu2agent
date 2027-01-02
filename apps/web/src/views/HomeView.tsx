@@ -16,7 +16,11 @@ import type { SearchGateway } from "../domain/search_client";
 import type { CalendarGateway } from "../domain/calendar_client";
 import type { CommitmentsGateway } from "../domain/commitments_client";
 import type { McpGateway } from "../domain/mcp_client";
-import type { ApprovalsGateway, ApprovalView } from "../domain/approvals_client";
+import {
+  formatApprovalSummary,
+  type ApprovalsGateway,
+  type ApprovalView,
+} from "../domain/approvals_client";
 import type { InboxGateway, InboxRow } from "../domain/inbox_client";
 import type { TaskGateway, TaskRecord } from "../domain/task_client";
 import type { DeviceGateway, DeviceReminder } from "../domain/device_client";
@@ -175,11 +179,16 @@ export function HomeView(props: HomeViewProps) {
           )}
           {pendingApprovals !== null && pendingApprovals.length > 0 && (
             <ul>
-              {pendingApprovals.slice(0, 5).map((row) => (
-                <li key={row.approvalId}>
-                  {row.tool}（{row.toolCallId}）
-                </li>
-              ))}
+              {pendingApprovals.slice(0, 5).map((row) => {
+                const info = formatApprovalSummary(row);
+                return (
+                  <li key={row.approvalId}>
+                    [{info.sourceLabel}] {info.toolLabel}
+                    {info.summary ? ` — ${info.summary}` : ""}
+                    {`（${row.approvalId}）`}
+                  </li>
+                );
+              })}
             </ul>
           )}
           <button type="button" onClick={() => onNavigate("workbench")}>

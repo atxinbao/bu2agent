@@ -1229,8 +1229,10 @@ impl McpState {
             match latest_approval_for_tool_and_digest(&conn, TOOL_CONTRACT_CALENDAR_CREATE, &digest)? {
                 None => {
                     let msg = format!(
-                        "{TOOL_CONTRACT_CALENDAR_CREATE} {requested_cal} {}..{}",
-                        params.start_ms, params.end_ms
+                        "{TOOL_CONTRACT_CALENDAR_CREATE} {requested_cal} {}..{} all_day={all_day} title_len={}",
+                        params.start_ms,
+                        params.end_ms,
+                        title.chars().count()
                     );
                     let record = new_pending_approval(&conn, TOOL_CONTRACT_CALENDAR_CREATE, &digest, msg)?;
                     let approval_id = record.tool_call_id.clone();

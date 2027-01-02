@@ -561,3 +561,194 @@ fn r4_first_boot_hot_sync_retries_after_failure() {
         "mail 2 + calendar 1 + contacts 1 after retry"
     );
 }
+
+struct FakeNotesSource {
+    notes: Mutex<Vec<mock_gateway::notes_source::NoteView>>,
+}
+
+impl mock_gateway::notes_source::NotesSource for FakeNotesSource {
+    fn folder_exists(&self, folder: &str) -> Result<bool, mock_gateway::notes_source::NotesError> {
+        Ok(folder == "Work")
+    }
+    fn list_notes(
+        &self,
+        folder: &str,
+    ) -> Result<Vec<mock_gateway::notes_source::NoteView>, mock_gateway::notes_source::NotesError>
+    {
+        Ok(self
+            .notes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|n| n.folder == folder)
+            .cloned()
+            .collect())
+    }
+    fn get_note(
+        &self,
+        _folder: &str,
+        _native_id: &str,
+    ) -> Result<Option<mock_gateway::notes_source::NoteView>, mock_gateway::notes_source::NotesError>
+    {
+        Ok(None)
+    }
+    fn create_note(
+        &self,
+        _folder: &str,
+        _name: &str,
+        _body: &str,
+    ) -> Result<mock_gateway::notes_source::CreatedNote, mock_gateway::notes_source::NotesError>
+    {
+        Err(mock_gateway::notes_source::NotesError::Unavailable("fake".into()))
+    }
+    fn set_body(
+        &self,
+        _folder: &str,
+        _native_id: &str,
+        _body: &str,
+    ) -> Result<String, mock_gateway::notes_source::NotesError> {
+        Err(mock_gateway::notes_source::NotesError::Unavailable("fake".into()))
+    }
+    fn delete_note(
+        &self,
+        _folder: &str,
+        _native_id: &str,
+    ) -> Result<(), mock_gateway::notes_source::NotesError> {
+        Err(mock_gateway::notes_source::NotesError::Unavailable("fake".into()))
+    }
+}
+
+struct UnauthorizedCalendarBackend;
+
+impl CalendarBackend for UnauthorizedCalendarBackend {
+    fn list_events(&self) -> Result<Vec<CalendarEvent>, CalendarError> {
+        panic!("unauthorized calendar must not be queried by background auto-sync");
+    }
+    fn get_event(&self, _event_id: &str) -> Result<Option<CalendarEvent>, CalendarError> {
+        Ok(None)
+    }
+    fn calendar_exists(&self, _calendar_id: &str) -> Result<bool, CalendarError> {
+        Ok(false)
+    }
+    fn is_authorized_for_background_sync(&self) -> bool {
+        false
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn create_event(
+        &self,
+        _calendar_id: &str,
+        _title: &str,
+        _start_ms: i64,
+        _end_ms: i64,
+        _all_day: bool,
+        _location: Option<&str>,
+        _notes: Option<&str>,
+    ) -> Result<CreatedCalendarEvent, CalendarError> {
+        Err(CalendarError::Unavailable("fake".into()))
+    }
+}
+
+#[test]
+fn incremental_auto_sync_updates_new_rows_and_respects_disconnect_and_auth() {
+    let dir = temp_dir("incremental-auto-sync");
+    std::fs::create_dir_all(dir.join("files")).unwrap();
+    let (mail, calendar, contacts) = seeds();
+    let notes = Arc::new(FakeNotesSource {
+        notes: Mutex::new(vec![mock_gateway::notes_source::NoteView {
+            native_id: "note-native-1".into(),
+            folder: "Work".into(),
+            name: "First".into(),
+            plaintext: "initial note".into(),
+            password_protected: false,
+        }]),
+    });
+    let state = build_state(&dir, mail.clone(), calendar.clone(), contacts.clone())
+        .with_notes_source(notes.clone());
+
+    let first = run_first_boot_hot_sync(&state, None).expect("hot sync");
+    assert!(first.all_succeeded());
+    // Seed one explicitly synced note in folder "Work" so auto-sync knows to track "Work".
+    {
+        let mut conn = open_db(&dir);
+        mock_gateway::notes_sync::record_sync(
+            &mut conn,
+            &notes.notes.lock().unwrap(),
+            "Work",
+            "test-device",
+        )
+        .expect("seed note");
+    }
+
+    // Add new items across mail, calendar, contacts, and the already-synced Notes folder.
+    mail.messages.lock().unwrap().push(mail_message(
+        "m-new",
+        "bob@mock.invalid",
+        "周报",
+        "我们明天把会议纪要同步给大家。",
+    ));
+    calendar.events.lock().unwrap().push(CalendarEvent {
+        event_id: "evt-new".into(),
+        title: "复盘会".into(),
+        start_ms: 1_798_100_000_000,
+        end_ms: 1_798_103_600_000,
+        all_day: false,
+        calendar_id: Some("cal-work".into()),
+        calendar_title: Some("Work".into()),
+        location: None,
+        notes: None,
+    });
+    contacts.contacts.lock().unwrap().push(ContactView {
+        native_id: "c-new".into(),
+        display_name: "Bob".into(),
+        organization: "Acme".into(),
+        job_title: "CTO".into(),
+        phones: vec![],
+        emails: vec!["bob@mock.invalid".into()],
+        addresses: vec![],
+        birthday: None,
+    });
+    notes.notes.lock().unwrap().push(mock_gateway::notes_source::NoteView {
+        native_id: "note-native-2".into(),
+        folder: "Work".into(),
+        name: "Second".into(),
+        plaintext: "new synced note".into(),
+        password_protected: false,
+    });
+    // Also add a note in an unsynced folder — must NOT be picked up automatically.
+    notes.notes.lock().unwrap().push(mock_gateway::notes_source::NoteView {
+        native_id: "note-private".into(),
+        folder: "Private".into(),
+        name: "Private".into(),
+        plaintext: "must not sync".into(),
+        password_protected: false,
+    });
+
+    let inc = mock_gateway::first_boot::run_incremental_auto_sync(&state, None)
+        .expect("incremental sync");
+    assert_eq!(inc.mail_synced, 1);
+    assert_eq!(inc.calendar_synced, 1);
+    assert_eq!(inc.contacts_synced, 1);
+    assert_eq!(inc.notes_synced, 1);
+
+    let conn = open_db(&dir);
+    assert_eq!(
+        count(&conn, "SELECT COUNT(*) FROM notes WHERE folder = 'Private'"),
+        0,
+        "unsynced folder must never be scanned"
+    );
+    drop(conn);
+
+    // Disconnecting mail skips it; unauthorized calendar skips without calling list_events.
+    {
+        let mut conn = open_db(&dir);
+        sqlite_store::disconnect_source(&mut conn, "mail-source", "test-device")
+            .expect("disconnect mail");
+    }
+    let state2 = state.with_calendar_backend(Arc::new(UnauthorizedCalendarBackend));
+    let skipped = mock_gateway::first_boot::run_incremental_auto_sync(&state2, None)
+        .expect("skipped sync");
+    assert_eq!(skipped.mail_skipped_or_error.as_deref(), Some("disconnected"));
+    assert_eq!(skipped.calendar_skipped_or_error.as_deref(), Some("not_authorized"));
+    assert_eq!(skipped.mail_synced, 0);
+    assert_eq!(skipped.calendar_synced, 0);
+}

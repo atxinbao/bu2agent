@@ -45,7 +45,7 @@
 
 /// Rule-set version stamped on every edge these
 /// rules produce. Bump on any rule-text change.
-pub const PROMISE_RULE_VERSION: &str = "1";
+pub const PROMISE_RULE_VERSION: &str = "2";
 
 /// Stable rule ids, in first-match order.
 pub const PROMISE_RULE_WILL_SEND: &str = "promise-will-send";
@@ -68,33 +68,51 @@ pub struct PromiseHit {
 /// Delivery verbs: the action must be sending /
 /// handing over something, not looking, thinking,
 /// or calling.
-const DELIVERY_VERBS: [&str; 7] = ["发", "给", "提供", "提交", "寄", "交", "传"];
+const DELIVERY_VERBS: [&str; 10] = [
+    "发", "给", "提供", "提交", "寄", "交", "传", "同步", "分享", "补",
+];
 
 /// Recipient / deliverable markers: someone to send
 /// to, or a thing to send. "我会发你" has 你;
 /// "我会提供数据" has 数据; "我会看一下" has
 /// neither a delivery verb nor a marker.
-const RECIPIENT_MARKERS: [&str; 21] = [
+const RECIPIENT_MARKERS: [&str; 34] = [
     "你", "您", "合同", "报价", "发票", "文件", "资料", "数据", "报告", "链接", "截图", "代码",
-    "版本", "方案", "初稿", "清单", "材料", "文档", "邮件", "附件", "结果",
+    "版本", "方案", "初稿", "清单", "材料", "文档", "邮件", "附件", "结果", "纪要", "排期", "计划",
+    "结论", "答复", "反馈", "账单", "明细", "凭证", "PPT", "终稿", "大家", "群里",
 ];
 
 /// Sentence vetoes: reported speech, conditionals,
-/// and non-delivery actions. Any one of these in the
-/// sentence kills every rule hit in it.
-const VETO_MARKERS: [&str; 22] = [
+/// requests, negations, already-done states, and non-delivery actions.
+/// Avoid bare "请" so "请放心，我明天把合同发你" still matches.
+const VETO_MARKERS: [&str; 52] = [
     "他说", "她说", "他们说", "她们说", "据说", "上次说", "上次讲", "之前说", "他说过", "她说过",
     "转述", "如果", "假如", "要是", "万一", "倘若", "假设", "打电话", "打个电话", "告诉你",
-    "联系你", "已经",
+    "联系你", "已经", "请于", "请在", "请你", "请您", "请把", "请将", "请发", "请提供", "请提交",
+    "麻烦你", "麻烦您", "麻烦把", "能否", "能不能", "可否", "请问", "不会", "没法", "无法", "不能",
+    "暂不", "不用", "无需", "不需要", "已发", "已提交", "已提供", "已寄", "已传", "已同步",
 ];
 
-/// Sentence terminators for the split.
-fn split_sentences(body_text: &str) -> Vec<String> {
-    body_text
-        .split(['。', '！', '？', '\n', '；', ';'])
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect()
+/// Split text into `(sentence, is_question)` pairs.
+fn split_sentences_tagged(body_text: &str) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    for ch in body_text.chars() {
+        if matches!(ch, '。' | '！' | '？' | '!' | '?' | '\n' | '；' | ';') {
+            let trimmed = buf.trim();
+            if !trimmed.is_empty() {
+                out.push((trimmed.to_string(), ch == '？' || ch == '?'));
+            }
+            buf.clear();
+        } else {
+            buf.push(ch);
+        }
+    }
+    let trimmed = buf.trim();
+    if !trimmed.is_empty() {
+        out.push((trimmed.to_string(), false));
+    }
+    out
 }
 
 /// Character-index helper: the haystack as chars,
@@ -174,6 +192,24 @@ enum DueSpec {
     MonthDay(u32),
     /// Day n of the next month (1st when n is 0).
     NextMonthDay(u32),
+    /// Explicit (month, day): this year if >= base date, else next year.
+    MonthAndDay(u32, u32),
+}
+
+fn chinese_day_count(c: char) -> Option<i64> {
+    match c {
+        '一' => Some(1),
+        '两' | '二' => Some(2),
+        '三' => Some(3),
+        '四' => Some(4),
+        '五' => Some(5),
+        '六' => Some(6),
+        '七' => Some(7),
+        '八' => Some(8),
+        '九' => Some(9),
+        '十' => Some(10),
+        _ => None,
+    }
 }
 
 /// Match a time expression starting exactly at
@@ -182,6 +218,9 @@ enum DueSpec {
 /// beats "下周").
 fn time_expr_at(chars: &[char], i: usize) -> Option<(usize, DueSpec)> {
     let rest: String = chars[i..].iter().collect();
+    if rest.starts_with("下月初") {
+        return Some((3, DueSpec::NextMonthDay(1)));
+    }
     if rest.starts_with("下个月") {
         let after: Vec<char> = chars[i + 3..].to_vec();
         let mut digits = String::new();
@@ -192,11 +231,30 @@ fn time_expr_at(chars: &[char], i: usize) -> Option<(usize, DueSpec)> {
                 break;
             }
         }
-        if !digits.is_empty() && after.get(digits.len()) == Some(&'号') {
+        if !digits.is_empty() && matches!(after.get(digits.len()), Some('号' | '日')) {
             let day: u32 = digits.parse().unwrap_or(0);
             return Some((3 + digits.len() + 1, DueSpec::NextMonthDay(day)));
         }
         return Some((3, DueSpec::NextMonthDay(0)));
+    }
+    if rest.starts_with("下周末") {
+        return Some((3, DueSpec::NextWeek(0)));
+    }
+    if rest.starts_with("本周末") || rest.starts_with("这周末") {
+        return Some((3, DueSpec::ThisWeek(0)));
+    }
+    if rest.starts_with("周末") {
+        return Some((2, DueSpec::ThisWeek(0)));
+    }
+    if rest.starts_with("下星期") {
+        if let Some(w) = chars.get(i + 3).and_then(|c| weekday_of(*c)) {
+            return Some((4, DueSpec::NextWeek(w)));
+        }
+    }
+    if rest.starts_with("本星期") || rest.starts_with("这星期") {
+        if let Some(w) = chars.get(i + 3).and_then(|c| weekday_of(*c)) {
+            return Some((4, DueSpec::ThisWeek(w)));
+        }
     }
     if rest.starts_with("下周") {
         if let Some(w) = chars.get(i + 2).and_then(|c| weekday_of(*c)) {
@@ -204,26 +262,51 @@ fn time_expr_at(chars: &[char], i: usize) -> Option<(usize, DueSpec)> {
         }
         return Some((2, DueSpec::NextWeek(1)));
     }
-    if rest.starts_with("本周") {
+    if rest.starts_with("本周") || rest.starts_with("这周") {
         if let Some(w) = chars.get(i + 2).and_then(|c| weekday_of(*c)) {
             return Some((3, DueSpec::ThisWeek(w)));
         }
+        if chars.get(i + 2) == Some(&'内') {
+            return Some((2, DueSpec::ThisWeek(0)));
+        }
     }
-    if rest.starts_with("明天") {
+    if rest.starts_with("大后天") {
+        return Some((3, DueSpec::PlusDays(3)));
+    }
+    if rest.starts_with("今天下班") {
+        return Some((4, DueSpec::PlusDays(0)));
+    }
+    if rest.starts_with("今晚") || rest.starts_with("下班") || rest.starts_with("今日") || rest.starts_with("今天") {
+        return Some((2, DueSpec::PlusDays(0)));
+    }
+    if rest.starts_with("明早") || rest.starts_with("明晚") || rest.starts_with("明日") || rest.starts_with("明天") {
         return Some((2, DueSpec::PlusDays(1)));
     }
     if rest.starts_with("后天") {
         return Some((2, DueSpec::PlusDays(2)));
     }
-    if rest.starts_with("今天") {
-        return Some((2, DueSpec::PlusDays(0)));
-    }
     if rest.starts_with("月底") {
         return Some((2, DueSpec::MonthEnd));
+    }
+    if rest.starts_with("年底") {
+        return Some((2, DueSpec::MonthAndDay(12, 31)));
+    }
+    if rest.starts_with("星期") || rest.starts_with("礼拜") {
+        if let Some(w) = chars.get(i + 2).and_then(|c| weekday_of(*c)) {
+            return Some((3, DueSpec::NextOccurrence(w)));
+        }
     }
     if chars.get(i) == Some(&'周') {
         if let Some(w) = chars.get(i + 1).and_then(|c| weekday_of(*c)) {
             return Some((2, DueSpec::NextOccurrence(w)));
+        }
+    }
+    // Explicit Chinese relative day count: only when followed by 内/之/后 (never 前).
+    if let Some(n) = chars.get(i).and_then(|c| chinese_day_count(*c)) {
+        if matches!(chars.get(i + 1), Some('天' | '日'))
+            && matches!(chars.get(i + 2), Some('内' | '之' | '后'))
+        {
+            return Some((2, DueSpec::PlusDays(n)));
         }
     }
     if chars.get(i).map(|c| c.is_ascii_digit()).unwrap_or(false) {
@@ -233,7 +316,38 @@ fn time_expr_at(chars: &[char], i: usize) -> Option<(usize, DueSpec)> {
             digits.push(chars[j]);
             j += 1;
         }
-        if chars.get(j) == Some(&'号') {
+        // Explicit `M月D号` / `M月D日`.
+        if chars.get(j) == Some(&'月') {
+            let month: u32 = digits.parse().unwrap_or(0);
+            if (1..=12).contains(&month) {
+                let mut d_digits = String::new();
+                let mut k = j + 1;
+                while k < chars.len() && chars[k].is_ascii_digit() {
+                    d_digits.push(chars[k]);
+                    k += 1;
+                }
+                if !d_digits.is_empty() && matches!(chars.get(k), Some('号' | '日')) {
+                    let day: u32 = d_digits.parse().unwrap_or(0);
+                    if (1..=31).contains(&day) {
+                        return Some((k - i + 1, DueSpec::MonthAndDay(month, day)));
+                    }
+                }
+            }
+        }
+        // Numeric relative day count `N天内` / `N天后` (never `N天前`).
+        if matches!(chars.get(j), Some('天' | '日'))
+            && matches!(chars.get(j + 1), Some('内' | '之' | '后'))
+        {
+            let days: i64 = digits.parse().unwrap_or(0);
+            if (1..=90).contains(&days) {
+                return Some((j - i + 1, DueSpec::PlusDays(days)));
+            }
+        }
+        // `D号` or `D日前`/`D日内`/`D日之前`.
+        let unit = chars.get(j);
+        let is_day_unit = unit == Some(&'号')
+            || (unit == Some(&'日') && matches!(chars.get(j + 1), Some('前' | '内' | '之')));
+        if is_day_unit {
             let day: u32 = digits.parse().unwrap_or(0);
             if (1..=31).contains(&day) {
                 return Some((j - i + 1, DueSpec::MonthDay(day)));
@@ -330,6 +444,10 @@ fn due_ms_for(spec: DueSpec, base_ms: i64) -> i64 {
             let day = if d == 0 { 1 } else { d.min(days_in_month(ny, nm)) };
             days_from_civil(ny, nm, day)
         }
+        DueSpec::MonthAndDay(m, d) => {
+            let ty = if (m, d) >= (month, day) { year } else { year + 1 };
+            days_from_civil(ty, m, d.min(days_in_month(ty, m)))
+        }
     };
     target_day * MS_PER_DAY
 }
@@ -348,31 +466,38 @@ pub fn resolve_due(sentence: &str, base_ms: i64) -> Option<i64> {
 /// due-date resolution.
 pub fn extract_promises(body_text: &str, base_ms: i64) -> Vec<PromiseHit> {
     let mut hits = Vec::new();
-    for sentence in split_sentences(body_text) {
+    for (sentence, is_question) in split_sentences_tagged(body_text) {
+        if is_question
+            || sentence.starts_with("麻烦")
+            || sentence.starts_with("烦请")
+            || sentence.starts_with("劳烦")
+        {
+            continue;
+        }
         let chars = chars_of(&sentence);
         if contains_any(&chars, &VETO_MARKERS) {
             continue;
         }
         let due_ms = resolve_due(&sentence, base_ms);
-        let rule = if let Some(at) = contains_within(&chars, "我会", 0, chars.len()) {
-            if verb_and_marker(&chars, at + 2, 16) {
-                Some(PROMISE_RULE_WILL_SEND)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let rule = ["我会", "我们会", "我这边会"]
+            .iter()
+            .find_map(|m| {
+                contains_within(&chars, m, 0, chars.len()).and_then(|at| {
+                    if verb_and_marker(&chars, at + m.chars().count(), 16) {
+                        Some(PROMISE_RULE_WILL_SEND)
+                    } else {
+                        None
+                    }
+                })
+            });
         let rule = rule.or_else(|| {
-            // Dated first-person form: 我 + time
-            // expression + delivery verb ("我明天把文件
-            // 传给你"). Checked after "我会" so the
-            // will-send rule claims its own sentences.
+            // Dated first-person form: 我[们/这边] + time
+            // expression + delivery verb ("我们明天把方案发您").
             for (i, c) in chars.iter().enumerate() {
                 if *c != '我' {
                     continue;
                 }
-                for j in (i + 1)..((i + 5).min(chars.len())) {
+                for j in (i + 1)..((i + 6).min(chars.len())) {
                     if let Some((len, _)) = time_expr_at(&chars, j) {
                         if verb_and_marker(&chars, j + len, 16) {
                             return Some(PROMISE_RULE_DATED_SEND);
@@ -385,12 +510,14 @@ pub fn extract_promises(body_text: &str, base_ms: i64) -> Vec<PromiseHit> {
         });
         let rule = rule.or_else(|| {
             // Deadline form: time expression, then
-            // "前", then a delivery verb.
+            // "前" or "内", then a delivery verb.
             let mut i = 0;
             while i < chars.len() {
                 if let Some((len, _)) = time_expr_at(&chars, i) {
                     let end = i + len;
-                    if let Some(at) = contains_within(&chars, "前", end, 12) {
+                    let bound = contains_within(&chars, "前", end, 12)
+                        .or_else(|| contains_within(&chars, "内", end, 12));
+                    if let Some(at) = bound {
                         if verb_and_marker(&chars, at + 1, 12) {
                             return Some(PROMISE_RULE_DEADLINE_SEND);
                         }
@@ -403,25 +530,30 @@ pub fn extract_promises(body_text: &str, base_ms: i64) -> Vec<PromiseHit> {
             None
         });
         let rule = rule.or_else(|| {
-            let at = contains_within(&chars, "保证", 0, chars.len())
-                .or_else(|| contains_within(&chars, "我承诺", 0, chars.len()))
-                .or_else(|| contains_within(&chars, "我保证", 0, chars.len()));
-            match at {
-                Some(at) if verb_and_marker(&chars, at + 2, 16) => {
-                    Some(PROMISE_RULE_GUARANTEE)
-                }
-                _ => None,
-            }
+            ["我们承诺", "我们保证", "我承诺", "我保证", "保证"]
+                .iter()
+                .find_map(|m| {
+                    contains_within(&chars, m, 0, chars.len()).and_then(|at| {
+                        if verb_and_marker(&chars, at + m.chars().count(), 16) {
+                            Some(PROMISE_RULE_GUARANTEE)
+                        } else {
+                            None
+                        }
+                    })
+                })
         });
         let rule = rule.or_else(|| {
-            let at = ["我来", "稍后", "随后", "马上", "待会儿"]
+            ["我来", "我们来", "我先", "稍后", "随后", "马上", "待会儿", "晚点", "回头", "尽快"]
                 .iter()
-                .filter_map(|m| contains_within(&chars, m, 0, chars.len()))
-                .min();
-            match at {
-                Some(at) if verb_and_marker(&chars, at + 2, 16) => Some(PROMISE_RULE_SOON_SEND),
-                _ => None,
-            }
+                .find_map(|m| {
+                    contains_within(&chars, m, 0, chars.len()).and_then(|at| {
+                        if verb_and_marker(&chars, at + m.chars().count(), 16) {
+                            Some(PROMISE_RULE_SOON_SEND)
+                        } else {
+                            None
+                        }
+                    })
+                })
         });
         if let Some(rule_id) = rule {
             hits.push(PromiseHit {
@@ -538,5 +670,45 @@ mod tests {
         assert_eq!(days_from_civil(2024, 2, 29), 19_782);
         assert_eq!(days_in_month(2024, 2), 29);
         assert_eq!(days_in_month(2026, 2), 28);
+    }
+
+    #[test]
+    fn v2_colloquial_positives_and_vetoes() {
+        // Positives: plural/colloquial subjects, new deliverables, new time forms.
+        let hits = extract_promises("我们明天把会议纪要同步给大家", BASE_MON);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].rule_id, PROMISE_RULE_DATED_SEND);
+        assert_eq!(hits[0].due_ms, Some(1_797_292_800_000)); // 2026-12-15
+
+        let hits = extract_promises("下班前把排期发群里", BASE_MON);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].rule_id, PROMISE_RULE_DEADLINE_SEND);
+        assert_eq!(hits[0].due_ms, Some(1_797_206_400_000)); // 2026-12-14
+
+        let hits = extract_promises("三天内提供账单明细", BASE_MON);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].rule_id, PROMISE_RULE_DEADLINE_SEND);
+        assert_eq!(hits[0].due_ms, Some(1_797_465_600_000)); // 2026-12-17
+
+        let hits = extract_promises("本周内把终稿发你", BASE_MON);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].rule_id, PROMISE_RULE_DEADLINE_SEND);
+        assert_eq!(hits[0].due_ms, Some(1_797_724_800_000)); // 2026-12-20 (Sunday)
+
+        let hits = extract_promises("12月20日前提交方案", BASE_MON);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].rule_id, PROMISE_RULE_DEADLINE_SEND);
+        assert_eq!(hits[0].due_ms, Some(1_797_724_800_000)); // 2026-12-20
+
+        let hits = extract_promises("请放心，晚点把链接分享给你", BASE_MON);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].rule_id, PROMISE_RULE_SOON_SEND);
+
+        // Negatives: requests, questions, past relative days, negations.
+        assert!(extract_promises("请于周五前提交报告", BASE_MON).is_empty());
+        assert!(extract_promises("麻烦明天前把合同发我", BASE_MON).is_empty());
+        assert!(extract_promises("周五前能把报价发我吗？", BASE_MON).is_empty());
+        assert!(extract_promises("我三天前把文件发给你了", BASE_MON).is_empty());
+        assert!(extract_promises("暂时无法在周五前提供数据", BASE_MON).is_empty());
     }
 }

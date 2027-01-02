@@ -28,9 +28,10 @@ import type {
 import type { InboxGateway, InboxRow } from "../domain/inbox_client";
 import type { PlanGateway } from "../domain/plan_client";
 import type { Swarm, SwarmGateway } from "../domain/swarm_client";
-import type {
-  ApprovalView,
-  ApprovalsGateway,
+import {
+  formatApprovalSummary,
+  type ApprovalView,
+  type ApprovalsGateway,
 } from "../domain/approvals_client";
 import type { OutboxGateway, OutboxRow } from "../domain/outbox_client";
 import type { MandatesGateway } from "../domain/mandates_client";
@@ -403,16 +404,19 @@ export function WorkbenchView(props: WorkbenchViewProps) {
     }
   }
 
-  async function submitApprovalDecision(decision: "approve" | "reject") {
-    if (!approvalsClient || !approvalDetail) return;
-    const id = approvalDetail.approvalId;
-    const toolCallId = approvalDetail.toolCallId;
+  async function submitApprovalDecision(decision: "approve" | "reject", target?: ApprovalView) {
+    const row = target ?? approvalDetail;
+    if (!approvalsClient || !row) return;
+    const id = row.approvalId;
+    const toolCallId = row.toolCallId;
     setDecideApprovalBusy(true);
     setApprovalsError("");
     try {
       await agent.decideApproval(toolCallId, decision);
-      const fresh = await approvalsClient.get(id);
-      setApprovalDetail(fresh);
+      if (approvalDetail && approvalDetail.approvalId === id) {
+        const fresh = await approvalsClient.get(id);
+        setApprovalDetail(fresh);
+      }
       setApprovalEditable(false);
       setEditingApproval(false);
       setApprovalsNotice(`审批 ${id} 已${decision === "approve" ? "批准" : "拒绝"}。`);
@@ -433,17 +437,41 @@ export function WorkbenchView(props: WorkbenchViewProps) {
     const detail = expanded && approvalDetail && approvalDetail.approvalId === row.approvalId
       ? approvalDetail
       : null;
+    const canDecideRow = !row.consumed
+      && (row.status === "pending" || (row.status === "edited" && !row.bound));
     const canDecideApproval = detail !== null
       && !detail.consumed
       && (detail.status === "pending" || (detail.status === "edited" && !detail.bound));
+    const info = formatApprovalSummary(row);
     return (
       <li key={row.approvalId}>
-        <button type="button" onClick={() => void expandApprovalRow(row)}>
-          {row.approvalId} · {row.tool} · {row.status}
-          {row.bound ? " · 已绑定" : " · 未绑定"}
-          {row.message ? ` · ${row.message}` : ""}
-          {row.version !== null ? ` · v${row.version}` : ""}
-        </button>
+        <div className="row">
+          <button type="button" onClick={() => void expandApprovalRow(row)}>
+            [{info.sourceLabel}] {info.toolLabel} · {info.statusLabel}
+            {row.consumed ? "（已执行）" : ""}
+            {info.summary ? ` — ${info.summary}` : ""}
+            {` （${row.approvalId}）`}
+          </button>
+          {canDecideRow && (
+            <>
+              {" "}
+              <button
+                type="button"
+                disabled={decideApprovalBusy || editBusy}
+                onClick={() => void submitApprovalDecision("approve", row)}
+              >
+                批准
+              </button>{" "}
+              <button
+                type="button"
+                disabled={decideApprovalBusy || editBusy}
+                onClick={() => void submitApprovalDecision("reject", row)}
+              >
+                拒绝
+              </button>
+            </>
+          )}
+        </div>
         {expanded && approvalDetail && approvalDetail.approvalId === row.approvalId && (
           <div>
             <p>tool_call_id：{approvalDetail.toolCallId}</p>

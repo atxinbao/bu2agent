@@ -80,12 +80,10 @@ async fn main() {
         // missing model only logs a warning — the
         // gateway stays FTS-only.
         mock_gateway::vector_backfill::spawn_embedder_load(&state);
-        // R4 Q-R4-06 (a): first-boot hot sync — mail +
-        // calendar + contacts once, in the background,
-        // so the first launch warms the index. Never
-        // blocks startup; a failed run only logs and
-        // retries on the next start.
-        mock_gateway::first_boot::spawn_first_boot_hot_sync(&state);
+        // R4 + Phase 2: startup sync (first-boot hot sync or immediate
+        // incremental sync) plus periodic silent incremental auto-sync
+        // on a detached OS thread. Never blocks startup or shutdown.
+        mock_gateway::first_boot::spawn_background_auto_sync(&state);
         mock_gateway::server::serve(listener, state).await
     };
     // Graceful stop (Ctrl-C): remove the lock, but only

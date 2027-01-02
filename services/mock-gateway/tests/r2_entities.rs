@@ -822,7 +822,7 @@ async fn r2_promise_edge_from_mail_sync() {
     assert_eq!(edge["edge_type"], "promised_to_send");
     assert_eq!(edge["status"], "candidate");
     assert_eq!(edge["rule_id"], "promise-will-send");
-    assert_eq!(edge["rule_version"], "1");
+    assert_eq!(edge["rule_version"], "2");
     assert_eq!(edge["due_ms"], 1_797_552_000_000i64);
     assert_eq!(edge["subject_kind"], "entity");
     assert_eq!(edge["subject_id"], entity_id);

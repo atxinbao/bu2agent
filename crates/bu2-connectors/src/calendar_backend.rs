@@ -105,6 +105,11 @@ pub trait CalendarBackend: Send + Sync {
             "default calendar unsupported".to_string(),
         ))
     }
+    /// Whether the backend is already authorized for silent background sync
+    /// without triggering an OS permission prompt.
+    fn is_authorized_for_background_sync(&self) -> bool {
+        true
+    }
     #[allow(clippy::too_many_arguments)]
     fn create_event(
         &self,
@@ -249,6 +254,10 @@ impl CalendarBackend for EventKitCalendarBackend {
             .map_err(map_error)?
             .map(|c| c.identifier)
             .ok_or(CalendarError::NotFound)
+    }
+
+    fn is_authorized_for_background_sync(&self) -> bool {
+        EKEventStore::authorization_status(EKEntityType::Event) == EKAuthorizationStatus::FullAccess
     }
 
     fn create_event(
