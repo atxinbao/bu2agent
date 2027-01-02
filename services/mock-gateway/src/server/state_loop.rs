@@ -943,6 +943,7 @@ impl AppState {
                 .iter()
                 .map(|hit| {
                     serde_json::json!({
+                        "chunk_id": hit.chunk_id,
                         "source_type": hit.source_type,
                         "source_id": hit.source_id,
                         "native_id": hit.native_id,

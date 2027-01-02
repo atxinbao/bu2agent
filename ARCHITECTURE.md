@@ -26,6 +26,8 @@ crates/bu2-storage-graph   单文件 SQLite 存储与图谱表：sqlite_store（
 crates/bu2-model-router    模型驱动与流式 plumbing：deepseek / model_store / sse
 crates/bu2-connectors      源连接器：mail/notes/contacts/imessage/calendar/device/location
                            + 各 sync/send、mailbox_store、calendar_store、source_registry
+crates/bu2-mcp             Local MCP Server 与 bu2-mcp-server sidecar：stdio 传输、
+                           只读检索/实体/记忆工具 + 审批门控写试点（reminders.set_completed）
 services/mock-gateway      剩余编排：server（已拆子模块）、24 个 routes_*.rs、loop_engine、
                            task_runner（已拆子模块）、worker、wake_driver、evidence、
                            memory_context、stream_store、gateway_lock、lib、main
@@ -46,6 +48,8 @@ bu2-storage-graph（rusqlite bundled / serde / serde_json + agent-runtime）
 bu2-model-router ──┘   （+ reqwest rustls-tls / tokio / agent-desktop）
   ↑
 bu2-connectors（+ rusqlite / agent-desktop / eventkit 仅 macOS）
+  ↑
+bu2-mcp（+ bu2-contract / bu2-agent-runtime / bu2-storage-graph / bu2-connectors / rmcp）
   ↑
 services/mock-gateway（axum / reqwest / rusqlite / tokio / tower-http / image
                         + 全部五个新 crate + agent-desktop + eventkit 仅 macOS）
@@ -134,7 +138,7 @@ Effect：planned -> authorized -> started -> succeeded / failed / unknown
 
 ## 6. 存储与隐私红线
 
-- SQLite 单文件（`gateway.sqlite3`，WAL + synchronous FULL），当前 schema **v25**，前向迁移-only；`db_meta` 存 `db_schema_version`，`PRAGMA user_version` 恒为 0。
+- SQLite 单文件（`gateway.sqlite3`，WAL + synchronous FULL），当前 schema **v28**，前向迁移-only；`db_meta` 存 `db_schema_version`，`PRAGMA user_version` 恒为 0。
 - 事件是唯一事实来源：`events` 表 + `fold` 可重建状态表；Inbox/Outbox 在 SQLite store；JSONL 是导出/审计形态，不再是事实来源。
 - 隐私脱敏单 choke point：`redact_event_payload`（事件写盘前唯一脱敏点）；验证码明文永不进表/事件/日志/响应/digest 输入，只存 `code_hash`；邮件/备注正文只进本地 `source_payloads`（Q-R-11 已批），永不进事件/日志/未授权出站。
 - `PrivacyScope`（`bu2-contract`）：`LocalOnly` 数据永不进云模型与云镜像；`CloudAllowed` 出境也要过脱敏门。
@@ -152,13 +156,13 @@ Effect：planned -> authorized -> started -> succeeded / failed / unknown
 
 | 批 | 内容 | 状态 |
 |---|---|---|
-| R0 | crate 骨架拆分，零行为改变（本轮） | 实施中 |
-| R1 | 统一索引底座 + 跨源搜索（`source_payloads` + `context_chunks` + FTS5 + `/api/search`；jieba-rs 预分词 + unicode61，先跑分词 spike） | 未开始 |
-| R2 | 实体对齐 + 双时态边（最小版） | 未开始 |
-| R3 | 向量混合检索 + 模型路由（sqlite-vec + 后台本地 embedding，电池模式节流） | 未开始 |
-| R5 | Local MCP Server（在 R4 之前） | 未开始 |
-| R4 | 战情流首页 + 全局热键（Option+Space，可重绑） | 未开始 |
-| R6 | 云镜像 + 移动端（另批，单独报批） | 未开始 |
+| R0 | crate 骨架拆分，零行为改变（本轮） | 已完成 |
+| R1 | 统一索引底座 + 跨源搜索（`source_payloads` + `context_chunks` + FTS5 + `/api/search`；jieba-rs 预分词 + unicode61，先跑分词 spike） | 已完成 |
+| R2 | 实体对齐 + 双时态边（最小版） | 已完成（DB v27） |
+| R3 | 向量混合检索 + 模型路由（fastembed candle `bge-small-zh-v1.5` + 纯 Rust 余弦 / RRF 混合检索，后台向量回填） | 已完成（DB v28） |
+| R5 | Local MCP Server（在 R4 之前） | 代码与 Codex 端验收已过（第二客户端待补验） |
+| R4 | 战情流首页 + 全局热键（Option+Space，可重绑） | 代码已落地（W2 G1 向量门限已校准，待跑完 W2–W7 真机窗口复验） |
+| R6 | 云镜像 + 移动端（另批，单独报批） | 未开始（单独报批） |
 
 Loop 白名单在 R1 加只读 `context.search`（与 `memory.read` 同等治理）。R4 首屏三张卡：会议卡 + 遗漏承诺卡 + MCP 卡。语音转 Codex/Claude Code/Cursor 的终局复用现有 ORC/task_runner/worktree_store/patch_store，不建第二引擎。一人管多组织 = 单用户多项目/业务空间（现有 `space_store`），不是企业 SaaS，不用 Cedar。
 

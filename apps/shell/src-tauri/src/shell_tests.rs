@@ -781,7 +781,7 @@ fn r4_w1_war_room_invoke_roundtrip() {
     use std::net::TcpListener;
     let search_envelope = json!({
         "query": "hello world",
-        "results": [{"source_type": "mail", "source_id": "mail-1", "native_id": "1",
+        "results": [{"chunk_id": "chunk-mail-mail-1-0", "source_type": "mail", "source_id": "mail-1", "native_id": "1",
             "title": "t", "snippet": "s", "score": 0.5, "deep_link": "", "occurred_at": 7}],
         "count": 1, "limit": 50, "offset": 0,
     });

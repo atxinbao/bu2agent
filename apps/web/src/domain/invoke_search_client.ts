@@ -14,6 +14,7 @@ import type {
 } from "./search_client";
 
 interface ServerSearchResult {
+  chunk_id?: string;
   source_type: string;
   source_id: string;
   native_id: string;
@@ -34,6 +35,7 @@ interface ServerSearchEnvelope {
 
 function toSearchResult(server: ServerSearchResult): SearchResult {
   return {
+    chunkId: server.chunk_id ?? "",
     sourceType: server.source_type,
     sourceId: server.source_id,
     nativeId: server.native_id,

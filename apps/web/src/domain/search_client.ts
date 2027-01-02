@@ -18,6 +18,7 @@
 // gateway was on 3106).
 
 export interface SearchResult {
+  chunkId: string;
   sourceType: string;
   sourceId: string;
   nativeId: string;
@@ -53,6 +54,7 @@ export interface SearchGateway {
 }
 
 interface ServerSearchResult {
+  chunk_id?: string;
   source_type: string;
   source_id: string;
   native_id: string;
@@ -73,6 +75,7 @@ interface ServerSearchEnvelope {
 
 function toSearchResult(server: ServerSearchResult): SearchResult {
   return {
+    chunkId: server.chunk_id ?? "",
     sourceType: server.source_type,
     sourceId: server.source_id,
     nativeId: server.native_id,

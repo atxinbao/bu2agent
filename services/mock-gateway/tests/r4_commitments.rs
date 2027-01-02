@@ -75,13 +75,14 @@ fn contact_view(native_id: &str, display_name: &str, emails: &[&str]) -> Contact
 }
 
 /// Test-only fake mail source: seeded messages.
-// Mail 1 promises "tomorrow" from 2026-12-20, so its
-// due (2026-12-21) is already past at any run after
-// that. Mail 3 promises "next Wednesday" from the
-// same past date, so its due (2026-12-30) is still in
-// the future — the overdue filter's contrast case.
-// (A future mail DATE would not work: the edge's
-// `valid_at` is the mail date, and the radar's
+// Mail 1 promises "tomorrow" from `now - 2d`, so its
+// due (`base_day + 1`) is yesterday UTC midnight —
+// already past on any run. Mail 3 promises "next
+// Wednesday" from the same relative anchor, so its
+// due (`base_day + 7..13d`) is always in the future
+// (`now + 5..11d`) — the overdue filter's contrast
+// case. (A future mail DATE would not work: the
+// edge's `valid_at` is the mail date, and the radar's
 // currently-valid predicate hides edges whose
 // `valid_at` has not passed yet.) Mail 2 carries no
 // promise.
@@ -293,25 +294,29 @@ impl Harness {
         let dir = temp_dir("commitments");
         std::fs::create_dir_all(dir.join("files")).unwrap();
         let now = sqlite_store::now_ms() as i64;
+        let base_ms = now - 2 * 86_400_000;
+        let date_1 = mock_gateway::operation_binding::ms_to_iso8601_utc(base_ms);
+        let date_2 = mock_gateway::operation_binding::ms_to_iso8601_utc(base_ms + 3_600_000);
+        let date_3 = mock_gateway::operation_binding::ms_to_iso8601_utc(base_ms + 7_200_000);
         let mail = FakeMailSource::new(vec![
             mail_message(
                 "mail-1",
                 "dan@mock.invalid",
-                "2026-12-20T10:00:00+00:00",
+                &date_1,
                 "资料",
                 "资料\n我会明天把资料发你。",
             ),
             mail_message(
                 "mail-2",
                 "eve@mock.invalid",
-                "2026-12-20T11:00:00+00:00",
+                &date_2,
                 "周会",
                 "周会改到下周三。",
             ),
             mail_message(
                 "mail-3",
                 "dan@mock.invalid",
-                "2026-12-20T12:00:00+00:00",
+                &date_3,
                 "报告",
                 "报告\n我会下周三把报告发你。",
             ),
@@ -547,6 +552,11 @@ async fn r4_commitments_confirm_flow_end_to_end() {
     let (status, view) = h.get_json(&format!("/approvals/{approval_id}")).await;
     assert_eq!(status, StatusCode::OK, "{view}");
     assert_eq!(view["status"], "pending", "{view}");
+    let (status, editable) = h
+        .get_json(&format!("/approvals/{approval_id}/editable-message"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{editable}");
+    assert_eq!(editable["editable"], false, "{editable}");
     let (status, decided) = h
         .post_json(
             "/approval/decide",

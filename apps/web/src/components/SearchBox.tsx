@@ -149,8 +149,8 @@ export function SearchBox({ search, initialQuery, searchNonce, autoFocus, compac
       )}
       {!loading && error === null && results.length > 0 && (
         <ul className="search-results">
-          {results.map((result) => (
-            <li key={`${result.sourceType}-${result.sourceId}-${result.occurredAt}`} className="search-result">
+          {results.map((result, index) => (
+            <li key={result.chunkId || `${result.sourceType}-${result.sourceId}-${index}`} className="search-result">
               <div className="search-result-title">{result.title}</div>
               {result.snippet !== "" && <div className="search-result-snippet">{result.snippet}</div>}
               <div className="search-result-meta">

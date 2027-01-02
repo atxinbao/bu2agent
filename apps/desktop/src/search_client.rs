@@ -19,6 +19,8 @@ use crate::Result;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchResult {
+    #[serde(default)]
+    pub chunk_id: String,
     pub source_type: String,
     pub source_id: String,
     pub native_id: String,
@@ -162,7 +164,7 @@ mod tests {
 
     #[test]
     fn search_routes_to_the_configured_base_url() {
-        let envelope = r#"{"query":"hello","results":[{"source_type":"mail","source_id":"mail-1","native_id":"1","title":"t","snippet":"s","score":0.5,"deep_link":"","occurred_at":7}],"count":1,"limit":50,"offset":0}"#;
+        let envelope = r#"{"query":"hello","results":[{"chunk_id":"chunk-mail-mail-1-0","source_type":"mail","source_id":"mail-1","native_id":"1","title":"t","snippet":"s","score":0.5,"deep_link":"","occurred_at":7}],"count":1,"limit":50,"offset":0}"#;
         let (port, rx) = spawn_capture_server(200, envelope);
         let client = SearchClient::new(&format!("http://127.0.0.1:{port}")).expect("client");
         let found = client
@@ -174,6 +176,7 @@ mod tests {
             .expect("search runs");
         assert_eq!(found.query, "hello");
         assert_eq!(found.count, 1);
+        assert_eq!(found.results[0].chunk_id, "chunk-mail-mail-1-0");
         assert_eq!(found.results[0].source_type, "mail");
         let request = rx.recv_timeout(Duration::from_secs(2)).expect("request seen");
         assert!(

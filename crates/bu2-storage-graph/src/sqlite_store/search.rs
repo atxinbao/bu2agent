@@ -672,10 +672,27 @@ pub const HYBRID_TOP_N: i64 = 100;
 /// the query is at least this floor. Spike 1a measured
 /// a clean gap (0.441, 0.573) — pure invented-word top
 /// cosine max 0.441, se04 rescue 0.573, real-query
-/// target min 0.659 — and 0.50 sits inside it.
-/// Small-corpus calibration: robustness at 100k scale
-/// is unverified (R4 residual).
-pub const MIN_VECTOR_COSINE: f32 = 0.50;
+/// target min 0.659 — and 0.55 sits cleanly below
+/// se04 while tightening separation on short CJK
+/// chunks. Small-corpus calibration: robustness at
+/// 100k scale is unverified (R4 residual).
+pub const MIN_VECTOR_COSINE: f32 = 0.55;
+
+/// Whether `text` contains a CJK Unified Ideograph.
+/// `bge-small-zh-v1.5` is a Chinese-only BERT model:
+/// non-CJK / pure-ASCII queries and chunks collapse
+/// into an anisotropic subword cone with high false
+/// cosines, so in hybrid mode the vector leg runs
+/// only for CJK queries against CJK chunks while
+/// FTS5 (`unicode61`) handles ASCII tokens.
+fn contains_cjk(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(
+            c,
+            '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' | '\u{F900}'..='\u{FAFF}'
+        )
+    })
+}
 
 // R4 Q-R4-01(a) as amended 2026-12-22 (option (A)):
 // there is deliberately NO bm25 floor. FTS5 bm25 is
@@ -832,6 +849,7 @@ fn vector_leg_top_n(
     from_ms: Option<i64>,
     to_ms: Option<i64>,
     top_n: i64,
+    require_cjk: bool,
 ) -> Result<Vec<HybridCandidate>, String> {
     let mut stmt = conn
         .prepare(
@@ -870,6 +888,9 @@ fn vector_leg_top_n(
     let mut scored: Vec<(f32, HybridCandidate)> = rows
         .into_iter()
         .filter_map(|(candidate, blob)| {
+            if require_cjk && !contains_cjk(&candidate.body_text) {
+                return None;
+            }
             let embedding = embedding_from_blob(&blob)?;
             let score = cosine_similarity(query_embedding, &embedding);
             // R4 Q-R4-01(a) as amended: the cosine floor
@@ -987,8 +1008,17 @@ pub fn search_chunks_hybrid_with_k(
             }
         }
     }
-    if mode == SearchMode::Hybrid || mode == SearchMode::VectorOnly {
-        for (index, candidate) in vector_leg_top_n(conn, query_embedding, source, from_ms, to_ms, HYBRID_TOP_N)?
+    if mode == SearchMode::VectorOnly || (mode == SearchMode::Hybrid && contains_cjk(query)) {
+        let require_cjk = mode == SearchMode::Hybrid;
+        for (index, candidate) in vector_leg_top_n(
+            conn,
+            query_embedding,
+            source,
+            from_ms,
+            to_ms,
+            HYBRID_TOP_N,
+            require_cjk,
+        )?
             .into_iter()
             .enumerate()
         {

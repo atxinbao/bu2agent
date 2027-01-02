@@ -954,7 +954,7 @@ pub(crate) async fn sessions_send(
     // stream send also claims its guard entry in this same
     // critical section, so no second send can slip in
     // between the check and the claim.
-    let (context, stream_id) = {
+    let (mut context, stream_id) = {
         let mut sessions = state.sessions.lock().expect("session lock");
         let Some(record) = sessions.get_mut(&req.session_id) else {
             return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "unknown session" })))
@@ -1016,6 +1016,11 @@ pub(crate) async fn sessions_send(
         };
         (context, stream_id)
     };
+    if let Some(memory) = crate::memory_context::load_loop_memory(&state, Some(&req.session_id)) {
+        if !memory.text.is_empty() {
+            context.insert(0, ("system".to_string(), memory.text));
+        }
+    }
     if let Some(stream_id) = stream_id {
         return sessions_send_stream(state, req.session_id, text, context, stream_id)
             .await

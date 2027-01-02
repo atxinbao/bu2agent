@@ -3,6 +3,8 @@
 
 use super::*;
 
+static SWARM_PATCH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// The synthetic effect_id for swarm Evidence rows.
 /// There is no real Effect behind a fan-out /
 /// cross-check / merge row — the `executor:{task}:{step}`
@@ -1119,8 +1121,11 @@ async fn drive_swarm_merging(
         // goes to a temp file and is removed right
         // after the apply, success or not.
         let patch_path = std::env::temp_dir().join(format!(
-            "bu2agent-swarm-{}-{}.patch",
-            swarm.swarm_id, step.step_no
+            "bu2agent-swarm-{}-{}-{}-{}.patch",
+            std::process::id(),
+            SWARM_PATCH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            swarm.swarm_id,
+            step.step_no
         ));
         if std::fs::write(&patch_path, &patch).is_err() {
             conflict = Some((step.step_no, "patch_write_failed".to_string()));

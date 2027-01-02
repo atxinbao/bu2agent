@@ -770,6 +770,11 @@ async fn r1_mail_sync_indexes_body() {
     let results = body["results"].as_array().unwrap();
     assert_eq!(results.len(), 2, "{body}");
     for hit in results {
+        assert!(
+            hit["chunk_id"].as_str().is_some_and(|id| id.starts_with("chunk-mail-")),
+            "chunk_id missing or unexpected: {}",
+            hit["chunk_id"]
+        );
         assert_eq!(hit["source_type"], "mail");
         assert_eq!(hit["source_id"], "mail-1");
         assert_eq!(hit["native_id"], "mail-1");

@@ -1078,37 +1078,7 @@ pub(crate) async fn approval_decide(
     // `persist_approval` already uses below, so no new
     // deadlock. In JSONL / shadow mode there is no
     // SQLite row to load, so the 404 stands.
-    if !approvals.contains_key(&req.tool_call_id)
-        && state.sqlite_mode() == StateBackend::Sqlite
-        && !state.sqlite_is_broken()
-    {
-        if let Some(sqlite) = &state.sqlite {
-            let conn = sqlite.lock().expect("sqlite lock");
-            if let Ok(Some(row)) = sqlite_store::get_approval(&conn, &req.tool_call_id) {
-                if let Some(row_status) =
-                    crate::server::parse_approval_status(&row.status)
-                {
-                    approvals.insert(
-                        row.tool_call_id.clone(),
-                        ApprovalState {
-                            tool: row.tool.clone(),
-                            status: row_status,
-                            binding: row.binding.clone(),
-                            consumed: row.consumed,
-                            operation_digest: row.operation_digest.clone(),
-                            action_binding: row.action_binding.clone(),
-                            effect_binding: row.effect_binding.clone(),
-                            message: row.message.clone(),
-                            command: row.command.clone(),
-                            consumed_by_worker_session_id: row
-                                .consumed_by_worker_session_id
-                                .clone(),
-                        },
-                    );
-                }
-            }
-        }
-    }
+    ensure_sqlite_approval_loaded(&state, &mut approvals, &req.tool_call_id);
     let Some(record) = approvals.get_mut(&req.tool_call_id) else {
         return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "unknown tool_call_id" }))).into_response();
     };
@@ -1350,10 +1320,75 @@ pub(crate) async fn approvals_get(
     }
 }
 
+/// Fold a runtime SQLite approval row into `state.approvals`
+/// on cache miss (SQLite mode only). Shared by
+/// `approval_decide` and `approval_edit_message` so runtime
+/// rows created by R4 confirm or R5 MCP work without restart.
+fn ensure_sqlite_approval_loaded(
+    state: &AppState,
+    approvals: &mut std::collections::HashMap<String, ApprovalState>,
+    approval_id: &str,
+) {
+    if !approvals.contains_key(approval_id)
+        && state.sqlite_mode() == StateBackend::Sqlite
+        && !state.sqlite_is_broken()
+    {
+        if let Some(sqlite) = &state.sqlite {
+            let conn = sqlite.lock().expect("sqlite lock");
+            if let Ok(Some(row)) = sqlite_store::get_approval(&conn, approval_id) {
+                if let Some(row_status) = crate::server::parse_approval_status(&row.status) {
+                    approvals.insert(
+                        row.tool_call_id.clone(),
+                        ApprovalState {
+                            tool: row.tool.clone(),
+                            status: row_status,
+                            binding: row.binding.clone(),
+                            consumed: row.consumed,
+                            operation_digest: row.operation_digest.clone(),
+                            action_binding: row.action_binding.clone(),
+                            effect_binding: row.effect_binding.clone(),
+                            message: row.message.clone(),
+                            command: row.command.clone(),
+                            consumed_by_worker_session_id: row
+                                .consumed_by_worker_session_id
+                                .clone(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+}
+
 pub(crate) async fn approval_editable_message(
     State(state): State<AppState>,
     axum::extract::Path(approval_id): axum::extract::Path<String>,
 ) -> impl IntoResponse {
+    if state.sqlite_mode() == StateBackend::Sqlite {
+        if state.sqlite_is_broken() {
+            return sqlite_error_response();
+        }
+        let Some(sqlite) = &state.sqlite else {
+            return sqlite_error_response();
+        };
+        let conn = sqlite.lock().expect("sqlite lock");
+        return match sqlite_store::get_approval(&conn, &approval_id) {
+            Ok(Some(record)) => {
+                let bound = record.binding.is_some()
+                    || record.operation_digest.is_some()
+                    || record.effect_binding.is_some();
+                let editable = record.status == "pending" && !record.consumed && !bound;
+                Json(serde_json::json!({
+                    "approval_id": approval_id,
+                    "message": record.message,
+                    "editable": editable,
+                }))
+                .into_response()
+            }
+            Ok(None) => unknown_approval(),
+            Err(_) => sqlite_error_response(),
+        };
+    }
     let approvals = state.approvals.lock().expect("approval lock");
     match approvals.get(&approval_id) {
         Some(record) => Json(serde_json::json!({
@@ -1380,6 +1415,7 @@ pub(crate) async fn approval_edit_message(
         return bad_request("message must not be empty");
     };
     let mut approvals = state.approvals.lock().expect("approval lock");
+    ensure_sqlite_approval_loaded(&state, &mut approvals, &approval_id);
     let Some(record) = approvals.get_mut(&approval_id) else {
         return unknown_approval();
     };

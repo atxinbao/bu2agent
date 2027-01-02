@@ -341,6 +341,7 @@ export function WorkbenchView(props: WorkbenchViewProps) {
   const [editingApproval, setEditingApproval] = useState(false);
   const [editDraft, setEditDraft] = useState("");
   const [editBusy, setEditBusy] = useState(false);
+  const [decideApprovalBusy, setDecideApprovalBusy] = useState(false);
 
   async function refreshApprovals() {
     if (!approvalsClient) return;
@@ -402,12 +403,39 @@ export function WorkbenchView(props: WorkbenchViewProps) {
     }
   }
 
+  async function submitApprovalDecision(decision: "approve" | "reject") {
+    if (!approvalsClient || !approvalDetail) return;
+    const id = approvalDetail.approvalId;
+    const toolCallId = approvalDetail.toolCallId;
+    setDecideApprovalBusy(true);
+    setApprovalsError("");
+    try {
+      await agent.decideApproval(toolCallId, decision);
+      const fresh = await approvalsClient.get(id);
+      setApprovalDetail(fresh);
+      setApprovalEditable(false);
+      setEditingApproval(false);
+      setApprovalsNotice(`审批 ${id} 已${decision === "approve" ? "批准" : "拒绝"}。`);
+      await refreshApprovals();
+    } catch (e) {
+      setApprovalsError(errText(e));
+    } finally {
+      setDecideApprovalBusy(false);
+    }
+  }
+
   // ORC-5: one approval row (extracted so the
   // swarm group and the rest of the list share one
   // rendering — the grouping below is client-side,
   // by `SwarmView.steps[].approval_id`, Q-R5-13).
   function renderApprovalRow(row: ApprovalView) {
     const expanded = expandedApprovalId === row.approvalId;
+    const detail = expanded && approvalDetail && approvalDetail.approvalId === row.approvalId
+      ? approvalDetail
+      : null;
+    const canDecideApproval = detail !== null
+      && !detail.consumed
+      && (detail.status === "pending" || (detail.status === "edited" && !detail.bound));
     return (
       <li key={row.approvalId}>
         <button type="button" onClick={() => void expandApprovalRow(row)}>
@@ -439,10 +467,36 @@ export function WorkbenchView(props: WorkbenchViewProps) {
             {approvalDetail.supersedesVersion !== null && (
               <p>取代版本：v{approvalDetail.supersedesVersion}</p>
             )}
-            {approvalEditable && !editingApproval && (
-              <button type="button" onClick={() => setEditingApproval(true)}>
-                编辑消息
-              </button>
+            {!editingApproval && (canDecideApproval || approvalEditable) && (
+              <div className="row">
+                {canDecideApproval && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={decideApprovalBusy || editBusy}
+                      onClick={() => void submitApprovalDecision("approve")}
+                    >
+                      批准
+                    </button>{" "}
+                    <button
+                      type="button"
+                      disabled={decideApprovalBusy || editBusy}
+                      onClick={() => void submitApprovalDecision("reject")}
+                    >
+                      拒绝
+                    </button>{" "}
+                  </>
+                )}
+                {approvalEditable && (
+                  <button
+                    type="button"
+                    disabled={decideApprovalBusy || editBusy}
+                    onClick={() => setEditingApproval(true)}
+                  >
+                    编辑消息
+                  </button>
+                )}
+              </div>
             )}
             {editingApproval && (
               <div>
@@ -1877,7 +1931,7 @@ export function WorkbenchView(props: WorkbenchViewProps) {
         )}
         {approvalsClient && (
           <div>
-            <p>审批 {approvalRows.length} 条。点一行展开详情；只有未绑定、未消费、待审批的行才可编辑消息。</p>
+            <p>审批 {approvalRows.length} 条。点一行展开详情；待审批或未绑定的已编辑行可在此批准/拒绝，只有未绑定、未消费、待审批的行才可编辑消息。</p>
             <button type="button" onClick={() => void refreshApprovals()}>
               刷新审批
             </button>

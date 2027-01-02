@@ -39,10 +39,19 @@
 //! downloads).
 
 use bu2_storage_graph::sqlite_store::{
-    embed_chunks_for_source, index_source_payload, join_title_body, open_db, schema_version,
-    search_chunks, search_chunks_hybrid, Embedder, IndexInput, SearchMode, DB_SCHEMA_VERSION,
-    SOURCE_CALENDAR, SOURCE_MAIL, SOURCE_NOTES,
+    chunk_text, embed_chunks_for_source, index_source_payload, join_title_body, open_db,
+    schema_version, search_chunks, search_chunks_hybrid, Embedder, IndexInput, SearchMode,
+    DB_SCHEMA_VERSION, SOURCE_CALENDAR, SOURCE_CONTACTS, SOURCE_MAIL, SOURCE_NOTES,
 };
+
+fn contains_cjk(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(
+            c,
+            '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' | '\u{F900}'..='\u{FAFF}'
+        )
+    })
+}
 
 const NOW: i64 = 1_794_600_000_000;
 const DAY_MS: i64 = 86_400_000;
@@ -77,6 +86,59 @@ fn seed() -> Vec<IndexInput> {
         item(SOURCE_CALENDAR, "c-review", "季度复盘会改到周五上午十点", fresh),
         item(SOURCE_CALENDAR, "c-launch", "产品发布会提前到二十五号上午十点", fresh),
         item(SOURCE_CALENDAR, "c-standup", "每日站会上午九点半，线上进行", half_year),
+        IndexInput {
+            source_type: SOURCE_CONTACTS,
+            source_id: "ct-en".to_string(),
+            native_id: "native-ct-en".to_string(),
+            title: "John Smith".to_string(),
+            heading_path: "John Smith".to_string(),
+            body_text: join_title_body("John Smith", "+1 415-555-0199\njohn.smith@example.com"),
+            occurred_at: fresh,
+            origin_device_id: "mac-local".to_string(),
+        },
+        IndexInput {
+            source_type: SOURCE_CONTACTS,
+            source_id: "ct-phone".to_string(),
+            native_id: "native-ct-phone".to_string(),
+            title: "+86 138 0013 8000".to_string(),
+            heading_path: "+86 138 0013 8000".to_string(),
+            body_text: join_title_body("+86 138 0013 8000", "+86 138 0013 8000"),
+            occurred_at: fresh,
+            origin_device_id: "mac-local".to_string(),
+        },
+        IndexInput {
+            source_type: SOURCE_CONTACTS,
+            source_id: "ct-zh".to_string(),
+            native_id: "native-ct-zh".to_string(),
+            title: "林晓雯".to_string(),
+            heading_path: "林晓雯".to_string(),
+            body_text: join_title_body("林晓雯", "远景科技\n架构师\n13912345678\nlin@example.com"),
+            occurred_at: fresh,
+            origin_device_id: "mac-local".to_string(),
+        },
+        IndexInput {
+            source_type: SOURCE_CONTACTS,
+            source_id: "ct-short".to_string(),
+            native_id: "native-ct-short".to_string(),
+            title: "张伟".to_string(),
+            heading_path: "张伟".to_string(),
+            body_text: join_title_body("张伟", "13700001111"),
+            occurred_at: fresh,
+            origin_device_id: "mac-local".to_string(),
+        },
+        IndexInput {
+            source_type: SOURCE_MAIL,
+            source_id: "m-stripe".to_string(),
+            native_id: "native-m-stripe".to_string(),
+            title: "Receipt from Stripe".to_string(),
+            heading_path: "Receipt from Stripe".to_string(),
+            body_text: join_title_body(
+                "Receipt from Stripe",
+                "Your invoice #4821 for $29.00 has been paid.",
+            ),
+            occurred_at: fresh,
+            origin_device_id: "mac-local".to_string(),
+        },
     ]
 }
 
@@ -91,6 +153,8 @@ const REAL_QUERIES: &[(&str, &str)] = &[
     ("发布会提前到哪天", "chunk-calendar-c-launch-1"),
     ("人类简史读书笔记", "chunk-notes-n-book-1"),
     ("报销流程怎么走", "chunk-mail-m-expense-1"),
+    ("john.smith@example.com", "chunk-contacts-ct-en-1"),
+    ("Stripe", "chunk-mail-m-stripe-0"),
 ];
 
 const INVENTED_QUERIES: &[&str] = &[
@@ -103,6 +167,8 @@ const INVENTED_QUERIES: &[&str] = &[
     "火星殖民地税收政策",
     "紫色大象跳芭蕾",
     "blorptastic quux",
+    "珊瑚 水母",
+    "企鹅 北极熊",
     "明天下午三点半的量子会议",
     "周会改到火星时间",
     "红烧肉做法之量子纠缠版",
@@ -110,10 +176,10 @@ const INVENTED_QUERIES: &[&str] = &[
 
 /// The invented queries with no token overlap with the
 /// corpus (spike 1a log `r4-spike-1a.log`: these 8 had
-/// fts_n=0 pre-floor, top cosine <= 0.441). The gate
-/// must return 0 rows for exactly these; the other 4
-/// share real tokens and are excluded by design (see
-/// the module docs).
+/// fts_n=0 pre-floor, top cosine <= 0.441; plus 2-token
+/// Chinese no-overlap phrases). The gate must return 0
+/// rows for exactly these; the other 4 share real tokens
+/// and are excluded by design (see the module docs).
 const PURE_INVENTED_QUERIES: &[&str] = &[
     "zxqvkj bnmpl",
     "flibberty gibbet",
@@ -123,6 +189,8 @@ const PURE_INVENTED_QUERIES: &[&str] = &[
     "火星殖民地税收政策",
     "紫色大象跳芭蕾",
     "blorptastic quux",
+    "珊瑚 水母",
+    "企鹅 北极熊",
 ];
 
 #[test]
@@ -156,7 +224,12 @@ fn r4_threshold_invented_words_return_nothing() {
             NOW,
         )
         .expect("embed seed item");
-        assert_eq!(written, 2, "title + body chunks for {}", item.source_id);
+        assert_eq!(
+            written,
+            chunk_text(&item.body_text).len(),
+            "chunks for {}",
+            item.source_id
+        );
     }
     let mut real_fts_min_top = f64::MAX;
     let mut real_hyb_min_top = f64::MAX;
@@ -319,7 +392,12 @@ fn r4_threshold_se04_rescue_survives_floors() {
             NOW,
         )
         .expect("embed seed item");
-        assert_eq!(written, 2, "title + body chunks for {}", item.source_id);
+        assert_eq!(
+            written,
+            chunk_text(&item.body_text).len(),
+            "chunks for {}",
+            item.source_id
+        );
     }
     let query = "货能不能早点送到";
     let fts100 = search_chunks(&conn, query, None, None, None, 100, 0, NOW).expect("fts100");
@@ -395,12 +473,12 @@ fn r4_threshold_se04_rescue_survives_floors() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The cosine gap the 0.50 floor rests on (spike 1a):
-/// pure invented-word top cosine max 0.441, se04
-/// rescue 0.573, real-query target min 0.659. This test
-/// measures the cosines directly (not through search),
-/// so it validates the floor's calibration
-/// independently of the implementation.
+/// The cosine gap the 0.55 floor rests on:
+/// pure CJK invented-word top cosine < 0.55, se04
+/// rescue ~0.573, real CJK query target >= 0.659. This
+/// test measures the cosines directly over individual
+/// CJK chunks (matching the hybrid vector leg), so it
+/// validates the floor's calibration independently.
 #[test]
 fn r4_threshold_cosine_gap_holds() {
     let Ok(cache_dir) = std::env::var("BU2AGENT_TEST_MODEL_CACHE_DIR") else {
@@ -409,9 +487,20 @@ fn r4_threshold_cosine_gap_holds() {
     };
     let embedder = Embedder::load(std::path::Path::new(&cache_dir)).expect("load cached model");
     let items = seed();
-    let texts: Vec<&str> = items.iter().map(|i| i.body_text.as_str()).collect();
+    let mut chunk_entries: Vec<(String, String)> = Vec::new();
+    for item in &items {
+        for (idx, chunk) in chunk_text(&item.body_text).into_iter().enumerate() {
+            if contains_cjk(&chunk) {
+                chunk_entries.push((
+                    format!("chunk-{}-{}-{idx}", item.source_type, item.source_id),
+                    chunk,
+                ));
+            }
+        }
+    }
+    let texts: Vec<&str> = chunk_entries.iter().map(|(_, text)| text.as_str()).collect();
     let chunk_vecs = embedder.embed(&texts).expect("embed corpus");
-    let ids: Vec<&str> = items.iter().map(|i| i.source_id.as_str()).collect();
+    let ids: Vec<&str> = chunk_entries.iter().map(|(id, _)| id.as_str()).collect();
     fn cosine(a: &[f32], b: &[f32]) -> f32 {
         let (mut dot, mut na, mut nb) = (0.0f32, 0.0f32, 0.0f32);
         for (x, y) in a.iter().zip(b.iter()) {
@@ -422,8 +511,11 @@ fn r4_threshold_cosine_gap_holds() {
         let d = na.sqrt() * nb.sqrt();
         if d == 0.0 { 0.0 } else { dot / d }
     }
-    println!("--- COSINE: real queries (target cosine) ---");
+    println!("--- COSINE: real CJK queries (target cosine) ---");
     for (query, target) in REAL_QUERIES {
+        if !contains_cjk(query) {
+            continue;
+        }
         let q = embedder.embed_one(query).expect("embed query");
         let mut scored: Vec<(f32, &str)> = chunk_vecs
             .iter()
@@ -431,25 +523,26 @@ fn r4_threshold_cosine_gap_holds() {
             .map(|(v, id)| (cosine(&q, v), *id))
             .collect();
         scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        let target_id = target.strip_prefix("chunk-").unwrap_or(target);
         let target_cos = scored
             .iter()
-            .find(|(_, id)| target_id.contains(id))
+            .find(|(_, id)| id == target)
             .map(|(c, _)| *c)
             .unwrap_or(0.0);
         println!(
-            "COS-REAL q={query:?} top={:.3} target_cos={target_cos:.3}",
-            scored[0].0
+            "COS-REAL q={query:?} top={:.3} ({}) target_cos={target_cos:.3}",
+            scored[0].0, scored[0].1
         );
-        // Every real target clears the 0.50 floor (spike
-        // 1a: min 0.659).
+        // Every real CJK target clears the 0.55 floor.
         assert!(
-            target_cos >= 0.50,
+            target_cos >= 0.55,
             "real query {query:?} target cosine {target_cos:.3} is below the floor"
         );
     }
-    println!("--- COSINE: invented queries (top cosine over corpus) ---");
+    println!("--- COSINE: invented CJK queries (top cosine over CJK chunks) ---");
     for query in INVENTED_QUERIES {
+        if !contains_cjk(query) {
+            continue;
+        }
         let q = embedder.embed_one(query).expect("embed query");
         let mut scored: Vec<(f32, &str)> = chunk_vecs
             .iter()
@@ -458,17 +551,16 @@ fn r4_threshold_cosine_gap_holds() {
             .collect();
         scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
         println!(
-            "COS-INV q={query:?} top={:.3} second={:.3}",
-            scored[0].0, scored[1].0
+            "COS-INV q={query:?} top={:.3} ({}) second={:.3} ({})",
+            scored[0].0, scored[0].1, scored[1].0, scored[1].1
         );
-        // Pure invented words top out below the floor
-        // (spike 1a: max 0.441); shared-token phrases
-        // overlap the real range and are excluded.
+        // Pure invented CJK words top out below the 0.55 floor;
+        // shared-token phrases overlap the real range and are excluded.
         if PURE_INVENTED_QUERIES.contains(query) {
             assert!(
-                scored[0].0 < 0.50,
-                "pure invented query {query:?} top cosine {:.3} clears the floor — the gap closed",
-                scored[0].0
+                scored[0].0 < 0.55,
+                "pure invented query {query:?} top cosine {:.3} ({}) clears the floor — the gap closed",
+                scored[0].0, scored[0].1
             );
         }
     }
@@ -479,10 +571,9 @@ fn r4_threshold_cosine_gap_holds() {
     let se04_v = embedder.embed(&[se04_body]).expect("embed se04 body");
     let se04_cos = cosine(&se04_q, &se04_v[0]);
     println!("COS-SE04 rescue_cos={se04_cos:.3}");
-    // The rescue clears the floor (spike 1a: 0.573) —
-    // the gap (0.441, 0.573) the 0.50 floor sits in.
+    // The rescue clears the 0.55 floor (spike 1a: 0.573).
     assert!(
-        se04_cos > 0.50,
+        se04_cos > 0.55,
         "se04 rescue cosine {se04_cos:.3} is below the floor — the gap closed"
     );
 }
