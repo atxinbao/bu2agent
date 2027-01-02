@@ -625,11 +625,27 @@ export function App() {
     );
   }
 
+  async function openQuickSearch() {
+    if (isInvoke) {
+      try {
+        const shown = await invoke<boolean>("show_spotlight");
+        if (shown) return;
+      } catch {
+        // Fallback to Home search when spotlight window is unavailable.
+      }
+    }
+    setScreen("home");
+    setSpotlightQuery({ query: "", nonce: Date.now() });
+  }
+
   return (
     <div className="app">
       <header className="app-header">
         <h1>bu2agent</h1>
         <div className="status-line">
+          <button type="button" onClick={() => void openQuickSearch()}>
+            快速搜索
+          </button>
           <span>
             gateway:{" "}
             {isInvoke && gatewayStatus !== null

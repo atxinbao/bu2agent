@@ -287,6 +287,9 @@ const REDACTED_PAYLOAD_FIELDS: &[&str] = &[
     // `reminder_id` — the reminder's id, like `message_id`
     // for synced mail.
     "reminder_id",
+    // `edge_id` — bitemporal edge local id (`edge-N`), an id
+    // only, never snippet text.
+    "edge_id",
     // `approval_id` — the approval's local id
     // (`approval-N` / `approval-mcp-N`), like `message_id`.
     "approval_id",

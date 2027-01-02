@@ -95,6 +95,13 @@ pub trait ReminderBackend: Send + Sync {
     fn list(&self) -> Result<Vec<Reminder>, DeviceError>;
     fn get(&self, id: &str) -> Result<Option<Reminder>, DeviceError>;
     fn set_completed(&self, id: &str, completed: bool) -> Result<Reminder, DeviceError>;
+    fn create(&self, title: &str, notes: Option<&str>) -> Result<Reminder, DeviceError> {
+        let _ = (title, notes);
+        Err(DeviceError::new(
+            DeviceErrorKind::Unavailable,
+            "reminder create unsupported",
+        ))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,6 +163,48 @@ pub fn execute_set(
     }
 }
 
+/// Execute one reminder create behind the caller's approval gate:
+/// checks authorization first, runs create + readback verification
+/// inside the shared timeout budget.
+pub fn execute_create(
+    backend: &Arc<dyn ReminderBackend>,
+    title: &str,
+    notes: Option<&str>,
+    timeout: Duration,
+) -> ExecuteOutcome {
+    match backend.authorization_status() {
+        AuthorizationStatus::NotDetermined => return ExecuteOutcome::AwaitingAuthorization,
+        AuthorizationStatus::Denied => {
+            return ExecuteOutcome::Failed(DeviceError::new(
+                DeviceErrorKind::AuthorizationDenied,
+                "reminders access denied",
+            ));
+        }
+        AuthorizationStatus::Authorized => {}
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let backend = Arc::clone(backend);
+    let title_owned = title.to_string();
+    let notes_owned = notes.map(str::to_string);
+    std::thread::spawn(move || {
+        let outcome = match backend.create(&title_owned, notes_owned.as_deref()) {
+            Ok(created) => match backend.get(&created.id) {
+                Ok(Some(reminder)) if reminder.id == created.id => {
+                    ExecuteOutcome::Completed(reminder)
+                }
+                _ => ExecuteOutcome::Unknown,
+            },
+            Err(e) if e.kind == DeviceErrorKind::Timeout => ExecuteOutcome::Unknown,
+            Err(e) => ExecuteOutcome::Failed(e),
+        };
+        let _ = tx.send(outcome);
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(outcome) => outcome,
+        Err(_) => ExecuteOutcome::Unknown,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolveOutcome {
     Completed(Reminder),
@@ -204,6 +253,7 @@ pub struct FakeReminderBackend {
     auth: Mutex<AuthorizationStatus>,
     fault: Mutex<Option<FakeFault>>,
     delay: Mutex<Duration>,
+    next_id: std::sync::atomic::AtomicUsize,
 }
 
 impl FakeReminderBackend {
@@ -213,6 +263,7 @@ impl FakeReminderBackend {
             auth: Mutex::new(AuthorizationStatus::Authorized),
             fault: Mutex::new(None),
             delay: Mutex::new(Duration::ZERO),
+            next_id: std::sync::atomic::AtomicUsize::new(1),
         }
     }
 
@@ -295,6 +346,25 @@ impl ReminderBackend for FakeReminderBackend {
                 "reminder not found",
             )),
         }
+    }
+
+    fn create(&self, title: &str, _notes: Option<&str>) -> Result<Reminder, DeviceError> {
+        self.fail_or_delay()?;
+        let mut map = self.reminders.lock().unwrap();
+        let id = loop {
+            let n = self.next_id.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let candidate = format!("reminder-created-{n}");
+            if !map.contains_key(&candidate) {
+                break candidate;
+            }
+        };
+        let reminder = Reminder {
+            id: id.clone(),
+            title: title.to_string(),
+            completed: false,
+        };
+        map.insert(id, reminder.clone());
+        Ok(reminder)
     }
 }
 

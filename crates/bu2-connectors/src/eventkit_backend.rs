@@ -108,6 +108,49 @@ impl ReminderBackend for EventKitReminderBackend {
             completed: item.is_completed,
         })
     }
+
+    fn create(&self, title: &str, notes: Option<&str>) -> Result<Reminder, DeviceError> {
+        let store = open_store()?;
+        let before_ids: std::collections::HashSet<String> = store
+            .fetch_reminders_matching(&EKReminderPredicate::incomplete())
+            .map_err(map_error)?
+            .into_iter()
+            .filter_map(|item| item.identifier)
+            .collect();
+        let mut draft = EKReminder::new(title);
+        draft.notes = notes.filter(|s| !s.is_empty()).map(str::to_string);
+        store.save_reminder(&draft, true).map_err(map_error)?;
+        let matches: Vec<Reminder> = store
+            .fetch_reminders_matching(&EKReminderPredicate::incomplete())
+            .map_err(|_| {
+                DeviceError::new(
+                    DeviceErrorKind::Timeout,
+                    "created reminder readback unverified",
+                )
+            })?
+            .into_iter()
+            .filter_map(|item| {
+                let id = item.identifier?;
+                if !before_ids.contains(&id) && item.title == title && !item.is_completed {
+                    Some(Reminder {
+                        id,
+                        title: item.title,
+                        completed: item.is_completed,
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if matches.len() == 1 {
+            Ok(matches.into_iter().next().unwrap())
+        } else {
+            Err(DeviceError::new(
+                DeviceErrorKind::Timeout,
+                "created reminder readback unverified",
+            ))
+        }
+    }
 }
 
 #[cfg(test)]

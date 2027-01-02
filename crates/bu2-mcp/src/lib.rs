@@ -28,8 +28,9 @@ use std::sync::{
 use std::time::Duration;
 
 use bu2_agent_runtime::operation_binding::sha256_hex;
+use bu2_connectors::calendar_backend::{default_calendar_backend, CalendarBackend};
 use bu2_connectors::device_backend::{
-    execute_set, ExecuteOutcome, FakeReminderBackend, ReminderBackend,
+    execute_create, execute_set, ExecuteOutcome, FakeReminderBackend, ReminderBackend,
 };
 use bu2_storage_graph::memory_store::{get_memory, list_memories, MemoryScope};
 use bu2_storage_graph::sqlite_store::embedder::{resolve_model_cache_dir, Embedder};
@@ -55,6 +56,11 @@ pub const TOOL_ENTITY_GET: &str = "entity_get";
 pub const TOOL_MEMORY_LIST: &str = "memory_list";
 pub const TOOL_MEMORY_READ: &str = "memory_read";
 pub const TOOL_REMINDERS_SET_COMPLETED: &str = "reminders_set_completed";
+pub const TOOL_REMINDERS_CREATE: &str = "reminders_create";
+pub const TOOL_CALENDAR_CREATE: &str = "calendar_create";
+pub const TOOL_MEMORY_SAVE: &str = "memory_save";
+pub const TOOL_MEMORY_DEACTIVATE: &str = "memory_deactivate";
+pub const TOOL_COMMITMENTS_CONFIRM: &str = "commitments_confirm";
 
 /// Loop-arm clamps (brief §5): search limit defaults to 10,
 /// clamps 1..=50; entity search defaults to 50 (HTTP clamp
@@ -177,6 +183,7 @@ pub struct McpState {
     pub db: Mutex<Connection>,
     pub embedder: Mutex<Option<Embedder>>,
     pub backend: Arc<dyn ReminderBackend>,
+    pub calendar_backend: Arc<dyn CalendarBackend>,
     pub audit_failures: AtomicU64,
     pub origin_device_id: String,
 }
@@ -204,9 +211,15 @@ impl McpState {
             db: Mutex::new(db),
             embedder: Mutex::new(embedder),
             backend,
+            calendar_backend: default_calendar_backend(),
             audit_failures: AtomicU64::new(0),
             origin_device_id,
         }
+    }
+
+    pub fn with_calendar_backend(mut self, calendar_backend: Arc<dyn CalendarBackend>) -> Self {
+        self.calendar_backend = calendar_backend;
+        self
     }
 
     pub fn audit_failure_count(&self) -> u64 {
@@ -317,6 +330,58 @@ pub struct MemoryReadParams {
 pub struct RemindersSetCompletedParams {
     /// Reminder id (required).
     pub id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RemindersCreateParams {
+    /// Reminder title (required, non-empty).
+    pub title: String,
+    /// Optional reminder notes.
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CalendarCreateParams {
+    /// Event title (required, non-empty).
+    pub title: String,
+    /// Start timestamp in epoch milliseconds (required, > 0).
+    pub start_ms: i64,
+    /// End timestamp in epoch milliseconds (required, > start_ms).
+    pub end_ms: i64,
+    /// Whether the event is all-day (optional, default false).
+    #[serde(default)]
+    pub all_day: Option<bool>,
+    /// Target calendar identifier (optional; defaults to system default calendar).
+    #[serde(default)]
+    pub calendar_id: Option<String>,
+    /// Optional event location.
+    #[serde(default)]
+    pub location: Option<String>,
+    /// Optional event notes.
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct MemorySaveParams {
+    /// Memory content to persist (required, non-empty, <= 16384 chars).
+    pub content: String,
+    /// Layer: `user` (default) or `project`.
+    #[serde(default)]
+    pub layer: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct MemoryDeactivateParams {
+    /// Memory id to tombstone (required).
+    pub memory_id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CommitmentsConfirmParams {
+    /// Candidate commitment edge id to confirm (required).
+    pub edge_id: String,
 }
 
 // --- Read tools (sync; the rmcp wrappers call these) ---
@@ -905,6 +970,46 @@ impl Bu2McpServer {
     ) -> Result<String, String> {
         self.state.reminders_set_completed(params.0.id).await
     }
+
+    #[tool(name = "reminders_create", description = "Create one reminder (approval-gated). First call returns pending with approval_id and creates nothing; approve in the app, then retry the same call to create once; further retries replay.")]
+    pub async fn reminders_create_tool(
+        &self,
+        params: rmcp::handler::server::wrapper::Parameters<RemindersCreateParams>,
+    ) -> Result<String, String> {
+        self.state.reminders_create(params.0).await
+    }
+
+    #[tool(name = "calendar_create", description = "Create one calendar event (approval-gated). First call returns pending with approval_id and creates nothing; approve in the app, then retry the same call to create once; further retries replay.")]
+    pub async fn calendar_create_tool(
+        &self,
+        params: rmcp::handler::server::wrapper::Parameters<CalendarCreateParams>,
+    ) -> Result<String, String> {
+        self.state.calendar_create(params.0).await
+    }
+
+    #[tool(name = "memory_save", description = "Save one long-term memory row (approval-gated). First call returns pending with approval_id; approve in the app, then retry the same call to persist atomically; further retries replay.")]
+    pub async fn memory_save_tool(
+        &self,
+        params: rmcp::handler::server::wrapper::Parameters<MemorySaveParams>,
+    ) -> Result<String, String> {
+        self.state.memory_save(params.0)
+    }
+
+    #[tool(name = "memory_deactivate", description = "Tombstone/deactivate one memory row (approval-gated; text stays on disk). First call returns pending with approval_id; approve in the app, then retry the same call to deactivate; further retries replay.")]
+    pub async fn memory_deactivate_tool(
+        &self,
+        params: rmcp::handler::server::wrapper::Parameters<MemoryDeactivateParams>,
+    ) -> Result<String, String> {
+        self.state.memory_deactivate(params.0)
+    }
+
+    #[tool(name = "commitments_confirm", description = "Confirm a candidate missed-commitment edge (approval-gated). First call returns pending with approval_id; approve in the app, then retry the same call to flip candidate -> confirmed atomically; further retries replay.")]
+    pub async fn commitments_confirm_tool(
+        &self,
+        params: rmcp::handler::server::wrapper::Parameters<CommitmentsConfirmParams>,
+    ) -> Result<String, String> {
+        self.state.commitments_confirm(params.0)
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -913,7 +1018,7 @@ impl ServerHandler for Bu2McpServer {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("bu2agent-mcp", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-                "Read-only personal context (search, entity, memory) plus one approval-gated write pilot (reminders_set_completed).",
+                "Personal context read tools (search, entity_search, entity_get, memory_list, memory_read) plus approval-gated write tools (reminders_set_completed, reminders_create, calendar_create, memory_save, memory_deactivate, commitments_confirm).",
             )
     }
 }
@@ -949,6 +1054,23 @@ pub(crate) async fn dispatch_set_completed(
             &backend,
             &reminder_id,
             true,
+            Duration::from_secs(DEVICE_TIMEOUT_SECS),
+        )
+    })
+    .await
+    .unwrap_or(ExecuteOutcome::Unknown)
+}
+
+pub(crate) async fn dispatch_create_reminder(
+    backend: Arc<dyn ReminderBackend>,
+    title: String,
+    notes: Option<String>,
+) -> ExecuteOutcome {
+    tokio::task::spawn_blocking(move || {
+        execute_create(
+            &backend,
+            &title,
+            notes.as_deref(),
             Duration::from_secs(DEVICE_TIMEOUT_SECS),
         )
     })

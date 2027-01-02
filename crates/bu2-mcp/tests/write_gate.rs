@@ -374,3 +374,325 @@ fn tool_params_shape() {
         serde_json::from_str(r#"{"id":"reminder-1"}"#).expect("params");
     assert_eq!(params.id, "reminder-1");
 }
+
+struct CountingCalendarBackend {
+    creates: AtomicUsize,
+}
+
+impl CountingCalendarBackend {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            creates: AtomicUsize::new(0),
+        })
+    }
+
+    fn creates(&self) -> usize {
+        self.creates.load(Ordering::SeqCst)
+    }
+}
+
+impl bu2_connectors::calendar_backend::CalendarBackend for CountingCalendarBackend {
+    fn list_events(
+        &self,
+    ) -> Result<
+        Vec<bu2_connectors::calendar_backend::CalendarEvent>,
+        bu2_connectors::calendar_backend::CalendarError,
+    > {
+        Ok(vec![])
+    }
+
+    fn get_event(
+        &self,
+        _event_id: &str,
+    ) -> Result<
+        Option<bu2_connectors::calendar_backend::CalendarEvent>,
+        bu2_connectors::calendar_backend::CalendarError,
+    > {
+        Ok(None)
+    }
+
+    fn calendar_exists(
+        &self,
+        calendar_id: &str,
+    ) -> Result<bool, bu2_connectors::calendar_backend::CalendarError> {
+        Ok(calendar_id == "cal-work")
+    }
+
+    fn default_calendar_id(
+        &self,
+    ) -> Result<String, bu2_connectors::calendar_backend::CalendarError> {
+        Ok("cal-work".to_string())
+    }
+
+    fn create_event(
+        &self,
+        calendar_id: &str,
+        title: &str,
+        start_ms: i64,
+        end_ms: i64,
+        all_day: bool,
+        location: Option<&str>,
+        notes: Option<&str>,
+    ) -> Result<
+        bu2_connectors::calendar_backend::CreatedCalendarEvent,
+        bu2_connectors::calendar_backend::CalendarError,
+    > {
+        let n = self.creates.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(bu2_connectors::calendar_backend::CreatedCalendarEvent {
+            event_id: format!("evt-created-{n}"),
+            title: title.to_string(),
+            start_ms,
+            end_ms,
+            all_day,
+            calendar_id: Some(calendar_id.to_string()),
+            location: location.map(str::to_string),
+            notes: notes.map(str::to_string),
+        })
+    }
+}
+
+#[tokio::test]
+async fn reminders_create_approval_replay_and_audit_redaction() {
+    let conn = common::open_test_db();
+    let backend = Arc::new(FakeReminderBackend::new());
+    let state = common::make_state(conn, backend.clone());
+
+    let p = state
+        .reminders_create(bu2_mcp::RemindersCreateParams {
+            title: "secret-reminder-title-xyz".to_string(),
+            notes: Some("secret-note-body".to_string()),
+        })
+        .await
+        .expect("pending");
+    let approval_id = pending_json(&p)["approval_id"].as_str().unwrap().to_string();
+    assert!(backend.list().unwrap().is_empty(), "nothing created while pending");
+    {
+        let conn = state.db.lock().unwrap();
+        assert!(common::list_effects(&conn).is_empty());
+    }
+
+    state.decide_approval(&approval_id, true).expect("approve");
+    let done = state
+        .reminders_create(bu2_mcp::RemindersCreateParams {
+            title: "secret-reminder-title-xyz".to_string(),
+            notes: Some("secret-note-body".to_string()),
+        })
+        .await
+        .expect("create");
+    let done = pending_json(&done);
+    assert_eq!(done["status"], "completed");
+    assert_eq!(done["replayed"], false);
+    let rid = done["reminder_id"].as_str().unwrap().to_string();
+    assert_eq!(backend.list().unwrap().len(), 1);
+
+    let replay = state
+        .reminders_create(bu2_mcp::RemindersCreateParams {
+            title: "secret-reminder-title-xyz".to_string(),
+            notes: Some("secret-note-body".to_string()),
+        })
+        .await
+        .expect("replay");
+    let replay = pending_json(&replay);
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(replay["reminder_id"], rid);
+    assert_eq!(backend.list().unwrap().len(), 1);
+
+    let conn = state.db.lock().unwrap();
+    for (_, payload) in common::audit_rows(&conn, "mcp.write") {
+        assert!(!payload.contains("secret-reminder-title-xyz"));
+        assert!(!payload.contains("secret-note-body"));
+    }
+    assert!(bu2_storage_graph::sqlite_store::fold_matches_tables(&conn).unwrap());
+}
+
+#[tokio::test]
+async fn calendar_create_approval_replay_and_fact_row() {
+    let conn = common::open_test_db();
+    let cal_backend = CountingCalendarBackend::new();
+    let state = Arc::new(
+        bu2_mcp::McpState::new(conn, None, common::fake_backend(), "test-mcp".to_string())
+            .with_calendar_backend(cal_backend.clone()),
+    );
+    let params = || bu2_mcp::CalendarCreateParams {
+        title: "secret-meeting-title-99".to_string(),
+        start_ms: 1_798_000_000_000,
+        end_ms: 1_798_003_600_000,
+        all_day: Some(false),
+        calendar_id: None,
+        location: Some("Room 42".to_string()),
+        notes: Some("secret-agenda".to_string()),
+    };
+
+    let p = state.calendar_create(params()).await.expect("pending");
+    let approval_id = pending_json(&p)["approval_id"].as_str().unwrap().to_string();
+    assert_eq!(cal_backend.creates(), 0);
+    state.decide_approval(&approval_id, true).expect("approve");
+
+    let done = pending_json(&state.calendar_create(params()).await.expect("dispatch"));
+    assert_eq!(done["status"], "completed");
+    assert_eq!(done["replayed"], false);
+    assert_eq!(done["event_id"], "evt-created-1");
+    assert_eq!(done["calendar_id"], "cal-work");
+    assert_eq!(cal_backend.creates(), 1);
+
+    let replay = pending_json(&state.calendar_create(params()).await.expect("replay"));
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(replay["event_id"], "evt-created-1");
+    assert_eq!(cal_backend.creates(), 1);
+
+    let conn = state.db.lock().unwrap();
+    for (_, payload) in common::audit_rows(&conn, "mcp.write") {
+        assert!(!payload.contains("secret-meeting-title-99"));
+        assert!(!payload.contains("secret-agenda"));
+    }
+    assert!(bu2_storage_graph::sqlite_store::fold_matches_tables(&conn).unwrap());
+}
+
+#[test]
+fn memory_save_and_deactivate_approval_replay_and_fold() {
+    let conn = common::open_test_db();
+    let state = common::make_state(conn, common::fake_backend());
+
+    let p = state
+        .memory_save(bu2_mcp::MemorySaveParams {
+            content: "prefer concise replies 12345".to_string(),
+            layer: Some("user".to_string()),
+        })
+        .expect("save pending");
+    let appr = pending_json(&p)["approval_id"].as_str().unwrap().to_string();
+    state.decide_approval(&appr, true).expect("approve save");
+    let saved = pending_json(
+        &state
+            .memory_save(bu2_mcp::MemorySaveParams {
+                content: "prefer concise replies 12345".to_string(),
+                layer: Some("user".to_string()),
+            })
+            .expect("save dispatch"),
+    );
+    assert_eq!(saved["status"], "completed");
+    assert_eq!(saved["replayed"], false);
+    let mem_id = saved["memory_id"].as_str().unwrap().to_string();
+    assert!(mem_id.starts_with("memory-mcp-"));
+
+    let saved_replay = pending_json(
+        &state
+            .memory_save(bu2_mcp::MemorySaveParams {
+                content: "prefer concise replies 12345".to_string(),
+                layer: Some("user".to_string()),
+            })
+            .expect("save replay"),
+    );
+    assert_eq!(saved_replay["replayed"], true);
+    assert_eq!(saved_replay["memory_id"], mem_id);
+
+    // Deactivate (tombstone) the saved memory.
+    let dp = state
+        .memory_deactivate(bu2_mcp::MemoryDeactivateParams {
+            memory_id: mem_id.clone(),
+        })
+        .expect("deactivate pending");
+    let dappr = pending_json(&dp)["approval_id"].as_str().unwrap().to_string();
+    state.decide_approval(&dappr, true).expect("approve deactivate");
+    let done = pending_json(
+        &state
+            .memory_deactivate(bu2_mcp::MemoryDeactivateParams {
+                memory_id: mem_id.clone(),
+            })
+            .expect("deactivate dispatch"),
+    );
+    assert_eq!(done["deleted"], true);
+    assert_eq!(done["replayed"], false);
+
+    let replay = pending_json(
+        &state
+            .memory_deactivate(bu2_mcp::MemoryDeactivateParams {
+                memory_id: mem_id.clone(),
+            })
+            .expect("deactivate replay"),
+    );
+    assert_eq!(replay["replayed"], true);
+
+    let conn = state.db.lock().unwrap();
+    let row = bu2_storage_graph::memory_store::get_memory(&conn, &mem_id)
+        .unwrap()
+        .expect("tombstoned row kept");
+    assert!(row.deleted);
+    for (_, payload) in common::audit_rows(&conn, "mcp.write") {
+        assert!(!payload.contains("prefer concise replies 12345"));
+    }
+    assert!(bu2_storage_graph::sqlite_store::fold_matches_tables(&conn).unwrap());
+}
+
+#[test]
+fn commitments_confirm_approval_replay_reject_and_fold() {
+    let conn = common::open_test_db();
+    conn.execute(
+        "INSERT INTO bitemporal_edges
+         (edge_id, edge_type, subject_kind, subject_id, object_kind, object_id, due_ms, end_ms,
+          status, valid_at, invalid_at, created_at, expired_at, source_type, source_id, body_hash,
+          chunk_id, snippet, rule_id, rule_version, effect_id, updated_at, sync_seq, privacy_scope, origin_device_id)
+         VALUES
+         ('edge-1', 'promised_to_send', 'entity', 'ent-1', 'entity', 'ent-2', 1798000000000, NULL,
+          'candidate', 1797000000000, NULL, 1797000000000, NULL, 'mail', 'm1', 'hash1',
+          NULL, 'secret-promise-snippet', 'r1', '1', '', 1797000000000, 0, 'local', 'test-mcp'),
+         ('edge-2', 'promised_to_send', 'entity', 'ent-1', 'entity', 'ent-2', 1798000000000, NULL,
+          'candidate', 1797000000000, NULL, 1797000000000, NULL, 'mail', 'm2', 'hash2',
+          NULL, 'secret-promise-2', 'r1', '1', '', 1797000000000, 0, 'local', 'test-mcp')",
+        [],
+    )
+    .expect("seed edges");
+    let state = common::make_state(conn, common::fake_backend());
+
+    let p = state
+        .commitments_confirm(bu2_mcp::CommitmentsConfirmParams {
+            edge_id: "edge-1".to_string(),
+        })
+        .expect("pending");
+    let appr = pending_json(&p)["approval_id"].as_str().unwrap().to_string();
+    state.decide_approval(&appr, true).expect("approve");
+    let done = pending_json(
+        &state
+            .commitments_confirm(bu2_mcp::CommitmentsConfirmParams {
+                edge_id: "edge-1".to_string(),
+            })
+            .expect("confirm"),
+    );
+    assert_eq!(done["status"], "completed");
+    assert_eq!(done["replayed"], false);
+    assert_eq!(done["edge_id"], "edge-1");
+
+    let replay = pending_json(
+        &state
+            .commitments_confirm(bu2_mcp::CommitmentsConfirmParams {
+                edge_id: "edge-1".to_string(),
+            })
+            .expect("replay"),
+    );
+    assert_eq!(replay["replayed"], true);
+
+    // Reject path keeps edge-2 as candidate.
+    let p2 = state
+        .commitments_confirm(bu2_mcp::CommitmentsConfirmParams {
+            edge_id: "edge-2".to_string(),
+        })
+        .expect("pending 2");
+    let appr2 = pending_json(&p2)["approval_id"].as_str().unwrap().to_string();
+    state.decide_approval(&appr2, false).expect("reject");
+    let err = state
+        .commitments_confirm(bu2_mcp::CommitmentsConfirmParams {
+            edge_id: "edge-2".to_string(),
+        })
+        .expect_err("rejected");
+    assert!(err.contains("approval_rejected"));
+
+    let conn = state.db.lock().unwrap();
+    let e1 = bu2_storage_graph::sqlite_store::get_edge_by_id(&conn, "edge-1").unwrap().unwrap();
+    let e2 = bu2_storage_graph::sqlite_store::get_edge_by_id(&conn, "edge-2").unwrap().unwrap();
+    assert_eq!(e1.status, "confirmed");
+    assert!(!e1.effect_id.is_empty());
+    assert_eq!(e2.status, "candidate");
+    for (_, payload) in common::audit_rows(&conn, "mcp.write") {
+        assert!(!payload.contains("secret-promise"));
+    }
+    assert!(bu2_storage_graph::sqlite_store::fold_matches_tables(&conn).unwrap());
+}

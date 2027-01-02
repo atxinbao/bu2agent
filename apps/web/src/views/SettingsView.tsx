@@ -113,6 +113,7 @@ export function SettingsView({
   const [secret, setSecret] = useState("");
   const [pendingRemove, setPendingRemove] = useState(false);
   const [needsRestart, setNeedsRestart] = useState<"saved" | "removed" | null>(null);
+  const [shortcutInput, setShortcutInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -275,7 +276,9 @@ export function SettingsView({
     setBusy(true);
     setError(null);
     try {
-      setData(await settings.get());
+      const next = await settings.get();
+      setData(next);
+      setShortcutInput(next.spotlight_shortcut);
       try {
         setKey(await settings.keyStatus());
       } catch {
@@ -314,6 +317,59 @@ export function SettingsView({
         <p className="note">设置页仅在应用内可用（浏览器预览无壳命令）。</p>
       </div>
     );
+  }
+
+  async function saveSpotlightShortcut(nextValue?: string) {
+    const value = (nextValue ?? shortcutInput).trim();
+    if (!value) {
+      setError("快捷键不能为空。");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const updated = await settings.saveSpotlightShortcut(value);
+      setData(updated);
+      setShortcutInput(updated.spotlight_shortcut);
+      setNotice(`全局快速搜索快捷键已更新为 ${updated.spotlight_shortcut}。`);
+    } catch (err) {
+      setError(errText(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function resetSpotlightShortcut() {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const updated = await settings.resetSpotlightShortcut();
+      setData(updated);
+      setShortcutInput(updated.spotlight_shortcut);
+      setNotice(
+        updated.spotlight_registered
+          ? `已恢复默认快捷键 ${updated.spotlight_shortcut}。`
+          : `已恢复默认配置 ${updated.spotlight_shortcut}，但当前未注册成功（可用顶栏“快速搜索”或改绑）。`,
+      );
+    } catch (err) {
+      setError(errText(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function testOpenSpotlight() {
+    setError(null);
+    try {
+      const ok = await invoke<boolean>("show_spotlight");
+      if (!ok) {
+        setError("未能打开快速搜索窗口（spotlight 窗口不可用）。");
+      }
+    } catch (err) {
+      setError(errText(err));
+    }
   }
 
   async function pick() {
@@ -987,6 +1043,71 @@ export function SettingsView({
       <button type="button" onClick={() => void refresh()} disabled={busy}>
         刷新状态
       </button>
+
+      <h3>全局快速搜索快捷键 (Spotlight)</h3>
+      <p className="note">
+        支持自定义全局热键（macOS 下 Alt 即 Option；至少包含一个修饰键，如 Cmd+Shift+Space、Alt+Shift+Space）。
+        若与系统输入法切换或其他应用冲突，也可随时点击顶栏“快速搜索”按钮。
+      </p>
+      {data === null ? (
+        <p className="empty">正在读取设置…</p>
+      ) : (
+        <div>
+          <p>
+            当前快捷键：<code>{data.spotlight_shortcut}</code>{" "}
+            （{data.spotlight_registered ? "已注册生效" : "未注册（冲突或不可用）"}）
+          </p>
+          {data.spotlight_error && (
+            <p className="error">
+              注册失败：{data.spotlight_error}。请改绑其他组合键或使用顶栏“快速搜索”。
+            </p>
+          )}
+          <div className="row">
+            <input
+              type="text"
+              value={shortcutInput}
+              placeholder="例如 Cmd+Shift+Space"
+              aria-label="全局快速搜索快捷键"
+              onChange={(event) => setShortcutInput(event.target.value)}
+            />
+            <button
+              type="button"
+              onClick={() => void saveSpotlightShortcut()}
+              disabled={busy || shortcutInput.trim() === ""}
+            >
+              保存并生效
+            </button>
+            <button
+              type="button"
+              onClick={() => void saveSpotlightShortcut("Cmd+Shift+Space")}
+              disabled={busy}
+            >
+              预设 Cmd+Shift+Space
+            </button>
+            <button
+              type="button"
+              onClick={() => void saveSpotlightShortcut("Alt+Shift+Space")}
+              disabled={busy}
+            >
+              预设 Alt+Shift+Space
+            </button>
+            <button
+              type="button"
+              onClick={() => void resetSpotlightShortcut()}
+              disabled={busy}
+            >
+              恢复默认 (Option+Space)
+            </button>
+            <button
+              type="button"
+              onClick={() => void testOpenSpotlight()}
+              disabled={busy}
+            >
+              测试唤起快速搜索
+            </button>
+          </div>
+        </div>
+      )}
 
       <h3>默认工作目录</h3>
       <p className="note">

@@ -100,6 +100,11 @@ pub trait CalendarBackend: Send + Sync {
     fn list_events(&self) -> Result<Vec<CalendarEvent>, CalendarError>;
     fn get_event(&self, event_id: &str) -> Result<Option<CalendarEvent>, CalendarError>;
     fn calendar_exists(&self, calendar_id: &str) -> Result<bool, CalendarError>;
+    fn default_calendar_id(&self) -> Result<String, CalendarError> {
+        Err(CalendarError::Unavailable(
+            "default calendar unsupported".to_string(),
+        ))
+    }
     #[allow(clippy::too_many_arguments)]
     fn create_event(
         &self,
@@ -234,6 +239,16 @@ impl CalendarBackend for EventKitCalendarBackend {
             .calendar_with_identifier(calendar_id)
             .map_err(map_error)?;
         Ok(found.is_some())
+    }
+
+    fn default_calendar_id(&self) -> Result<String, CalendarError> {
+        ensure_readable()?;
+        let store = open_store()?;
+        store
+            .default_calendar_for_new_events()
+            .map_err(map_error)?
+            .map(|c| c.identifier)
+            .ok_or(CalendarError::NotFound)
     }
 
     fn create_event(

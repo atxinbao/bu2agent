@@ -3,9 +3,17 @@
 <plist version="1.0">
 <dict>
 	<key>NSRemindersFullAccessUsageDescription</key>
-	<string>bu2agent 需要访问提醒事项，以便在你批准后更新指定提醒的完成状态。</string>
+	<string>bu2agent 需要访问提醒事项，以便在你批准后读取、创建或更新指定提醒的完成状态。</string>
 	<key>NSRemindersUsageDescription</key>
-	<string>bu2agent 需要访问提醒事项，以便在你批准后更新指定提醒的完成状态。</string>
+	<string>bu2agent 需要访问提醒事项，以便在你批准后读取、创建或更新指定提醒的完成状态。</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>bu2agent 需要访问日历，以便在本地展示今日会议并在你批准后创建日程。</string>
+	<key>NSCalendarsUsageDescription</key>
+	<string>bu2agent 需要访问日历，以便在本地展示今日会议并在你批准后创建日程。</string>
+	<key>NSContactsUsageDescription</key>
+	<string>bu2agent 需要访问通讯录，以便在本地进行联系人检索与实体对齐。</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>bu2agent 需要通过 Apple Events 访问邮件或备忘录，以便在你触发同步或批准操作时在本地处理数据。</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>bu2agent 仅在你点击“记录当前位置”时读取一次当前位置，用于在本地记录一条样本；不会后台追踪，也不会上传位置。</string>
 </dict>

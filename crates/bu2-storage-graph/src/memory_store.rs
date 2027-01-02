@@ -315,7 +315,7 @@ pub fn delete_memory(
     Ok(found)
 }
 
-fn delete_memory_tx(
+pub fn delete_memory_tx(
     tx: &Transaction,
     memory_id: &str,
     origin_device_id: &str,

@@ -28,13 +28,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::gateway_home::{app_data_dir, default_working_dir};
 
-/// On-disk settings. Only the default working directory lives
-/// here this round; model credentials live in the Keychain, and
+/// Default global shortcut for the spotlight window (`Alt` = Option on macOS).
+pub const DEFAULT_SPOTLIGHT_SHORTCUT: &str = "Alt+Space";
+
+/// On-disk settings. Model credentials live in the Keychain, and
 /// audit records live in their own JSONLs.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SettingsFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_working_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spotlight_shortcut: Option<String>,
 }
 
 pub fn settings_path() -> PathBuf {

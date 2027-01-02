@@ -27,7 +27,8 @@ crates/bu2-model-router    模型驱动与流式 plumbing：deepseek / model_sto
 crates/bu2-connectors      源连接器：mail/notes/contacts/imessage/calendar/device/location
                            + 各 sync/send、mailbox_store、calendar_store、source_registry
 crates/bu2-mcp             Local MCP Server 与 bu2-mcp-server sidecar：stdio 传输、
-                           只读检索/实体/记忆工具 + 审批门控写试点（reminders.set_completed）
+                           5 个只读工具（search / entity_search / entity_get / memory_list / memory_read）
+                           + 6 个审批门控写工具（reminders_set_completed / reminders_create / calendar_create / memory_save / memory_deactivate / commitments_confirm）
 services/mock-gateway      剩余编排：server（已拆子模块）、24 个 routes_*.rs、loop_engine、
                            task_runner（已拆子模块）、worker、wake_driver、evidence、
                            memory_context、stream_store、gateway_lock、lib、main
@@ -160,8 +161,8 @@ Effect：planned -> authorized -> started -> succeeded / failed / unknown
 | R1 | 统一索引底座 + 跨源搜索（`source_payloads` + `context_chunks` + FTS5 + `/api/search`；jieba-rs 预分词 + unicode61，先跑分词 spike） | 已完成 |
 | R2 | 实体对齐 + 双时态边（最小版） | 已完成（DB v27） |
 | R3 | 向量混合检索 + 模型路由（fastembed candle `bge-small-zh-v1.5` + 纯 Rust 余弦 / RRF 混合检索，后台向量回填） | 已完成（DB v28） |
-| R5 | Local MCP Server（在 R4 之前） | 代码与 Codex 端验收已过（第二客户端待补验） |
-| R4 | 战情流首页 + 全局热键（Option+Space，可重绑） | 代码已落地（W2 G1 向量门限已校准，待跑完 W2–W7 真机窗口复验） |
+| R5 | Local MCP Server（在 R4 之前） | 已扩充至 11 工具（5 读 + 6 审批门控写）；`mcp-config-cli` 支持 `antigravity` / `claude` / `cursor`（macOS 默认注入 `MOCK_DEVICE_BACKEND=eventkit`） |
+| R4 | 战情流首页 + 全局热键（Option+Space，可重绑） | 已落地：支持设置页动态重绑/冲突提示与顶栏“快速搜索”兜底按钮 |
 | R6 | 云镜像 + 移动端（另批，单独报批） | 未开始（单独报批） |
 
 Loop 白名单在 R1 加只读 `context.search`（与 `memory.read` 同等治理）。R4 首屏三张卡：会议卡 + 遗漏承诺卡 + MCP 卡。语音转 Codex/Claude Code/Cursor 的终局复用现有 ORC/task_runner/worktree_store/patch_store，不建第二引擎。一人管多组织 = 单用户多项目/业务空间（现有 `space_store`），不是企业 SaaS，不用 Cedar。

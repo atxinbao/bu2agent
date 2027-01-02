@@ -42,7 +42,8 @@ use agent_desktop::device_client::DeviceClient;
 use agent_desktop::UnifiedError;
 
 use crate::gateway_lifecycle::GatewayLifecycle;
-use crate::settings_store;
+use crate::settings_store::{self, DEFAULT_SPOTLIGHT_SHORTCUT};
+use crate::spotlight::{self, SpotlightShortcutState};
 
 fn err_string(error: &UnifiedError) -> String {
     format!("{:?}: {}", error.code, error.redacted_detail)
@@ -55,6 +56,9 @@ pub struct SettingsOut {
     pub working_dir_valid: bool,
     pub file_root: String,
     pub working_dir_editable: bool,
+    pub spotlight_shortcut: String,
+    pub spotlight_registered: bool,
+    pub spotlight_error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -63,10 +67,18 @@ pub struct KeyStatusOut {
     pub redacted: Option<String>,
 }
 
-fn current_settings(lifecycle: &GatewayLifecycle) -> SettingsOut {
+fn current_settings(
+    lifecycle: &GatewayLifecycle,
+    shortcut_state: &SpotlightShortcutState,
+) -> SettingsOut {
     let root = settings_store::file_root();
     let stored = settings_store::load_settings();
     let resolved = settings_store::resolve_stored(&root, &stored.default_working_dir);
+    let snap = shortcut_state.snapshot();
+    let spotlight_shortcut = stored
+        .spotlight_shortcut
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| snap.shortcut.clone());
     SettingsOut {
         default_working_dir: if resolved.relative.is_empty() {
             None
@@ -77,6 +89,9 @@ fn current_settings(lifecycle: &GatewayLifecycle) -> SettingsOut {
         working_dir_valid: resolved.valid,
         file_root: root.to_string_lossy().into_owned(),
         working_dir_editable: !lifecycle.is_attached(),
+        spotlight_shortcut,
+        spotlight_registered: snap.registered,
+        spotlight_error: snap.error,
     }
 }
 
@@ -88,8 +103,11 @@ fn require_editable(lifecycle: &GatewayLifecycle) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn settings_get(lifecycle: State<'_, GatewayLifecycle>) -> SettingsOut {
-    current_settings(&lifecycle)
+pub fn settings_get(
+    lifecycle: State<'_, GatewayLifecycle>,
+    shortcut_state: State<'_, SpotlightShortcutState>,
+) -> SettingsOut {
+    current_settings(&lifecycle, &shortcut_state)
 }
 
 #[tauri::command]
@@ -132,31 +150,63 @@ pub async fn settings_pick_directory(
 pub fn settings_save_working_dir(
     path: String,
     lifecycle: State<'_, GatewayLifecycle>,
+    shortcut_state: State<'_, SpotlightShortcutState>,
 ) -> Result<SettingsOut, String> {
     require_editable(&lifecycle)?;
     let root = settings_store::file_root();
     let relative = settings_store::validate_working_dir(&root, Path::new(&path))?;
-    let stored = if relative.is_empty() {
+    let mut settings = settings_store::load_settings();
+    settings.default_working_dir = if relative.is_empty() {
         None
     } else {
         Some(relative)
     };
-    settings_store::save_settings(&settings_store::SettingsFile {
-        default_working_dir: stored,
-    })?;
-    Ok(current_settings(&lifecycle))
+    settings_store::save_settings(&settings)?;
+    Ok(current_settings(&lifecycle, &shortcut_state))
 }
 
 #[tauri::command]
 pub fn settings_clear_working_dir(
     lifecycle: State<'_, GatewayLifecycle>,
+    shortcut_state: State<'_, SpotlightShortcutState>,
 ) -> Result<SettingsOut, String> {
     // Clearing back to the root is safe even while attached:
     // it removes a preference, it never validates a new path.
-    settings_store::save_settings(&settings_store::SettingsFile {
-        default_working_dir: None,
-    })?;
-    Ok(current_settings(&lifecycle))
+    let mut settings = settings_store::load_settings();
+    settings.default_working_dir = None;
+    settings_store::save_settings(&settings)?;
+    Ok(current_settings(&lifecycle, &shortcut_state))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn settings_save_spotlight_shortcut<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    shortcut: String,
+    lifecycle: State<'_, GatewayLifecycle>,
+    shortcut_state: State<'_, SpotlightShortcutState>,
+) -> Result<SettingsOut, String> {
+    let status = spotlight::apply_spotlight_shortcut(&app, &shortcut, &shortcut_state, true)?;
+    let mut settings = settings_store::load_settings();
+    settings.spotlight_shortcut = if status.shortcut == DEFAULT_SPOTLIGHT_SHORTCUT {
+        None
+    } else {
+        Some(status.shortcut)
+    };
+    settings_store::save_settings(&settings)?;
+    Ok(current_settings(&lifecycle, &shortcut_state))
+}
+
+#[tauri::command]
+pub fn settings_reset_spotlight_shortcut<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    lifecycle: State<'_, GatewayLifecycle>,
+    shortcut_state: State<'_, SpotlightShortcutState>,
+) -> Result<SettingsOut, String> {
+    let mut settings = settings_store::load_settings();
+    settings.spotlight_shortcut = None;
+    settings_store::save_settings(&settings)?;
+    spotlight::apply_spotlight_shortcut(&app, DEFAULT_SPOTLIGHT_SHORTCUT, &shortcut_state, false)?;
+    Ok(current_settings(&lifecycle, &shortcut_state))
 }
 
 fn key_store() -> KeychainCredentialStore {

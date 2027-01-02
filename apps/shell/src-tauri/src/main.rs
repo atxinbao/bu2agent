@@ -67,19 +67,11 @@ fn main() {
         }))
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
-        // R4 global shortcut (Option+Space, §12 Q-R-06):
-        // `Alt` is the Option key on macOS. The string form
-        // parses via global-hotkey 0.8 (`"ALT"` modifier,
-        // `"SPACE"` key — verified against the crate source).
-        // NOTE: `with_shortcut` registers at plugin setup and
-        // a registration failure (another app already holds
-        // Option+Space) propagates out of plugin setup, so it
-        // can fail app startup — window validation must check
-        // the real-machine behaviour (see report).
+        // R4 global shortcut (rebindable, default Option+Space).
+        // Registered dynamically in `setup` via `init_spotlight_shortcut`
+        // so conflicts with macOS Input Source / other apps never abort startup.
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
-                .with_shortcut("Alt+Space")
-                .unwrap()
                 .with_handler(|app, _shortcut, event| {
                     if event.state == tauri_plugin_global_shortcut::ShortcutState::Pressed {
                         spotlight::toggle_spotlight(app);
@@ -91,6 +83,7 @@ fn main() {
     let builder = tauri::Builder::default();
     let app = builder
         .manage(gateway_lifecycle::GatewayLifecycle::default())
+        .manage(spotlight::SpotlightShortcutState::default())
         .invoke_handler(tauri::generate_handler![
             ping,
             app_info,
@@ -361,6 +354,8 @@ fn main() {
             settings_commands::settings_pick_directory,
             settings_commands::settings_save_working_dir,
             settings_commands::settings_clear_working_dir,
+            settings_commands::settings_save_spotlight_shortcut,
+            settings_commands::settings_reset_spotlight_shortcut,
             settings_commands::settings_key_status,
             settings_commands::settings_key_save,
             settings_commands::settings_key_remove,
@@ -403,6 +398,7 @@ fn main() {
                 // it on first run. Never blocks startup.
                 model_bundle::ensure_model_bundle(_app.handle());
                 spotlight::register_spotlight_window(_app.handle());
+                spotlight::init_spotlight_shortcut(_app.handle());
                 gateway_lifecycle::setup(_app.handle());
             }
             Ok(())

@@ -49,6 +49,11 @@ impl McpServerEntry {
         }
     }
 
+    pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.insert(key.into(), value.into());
+        self
+    }
+
     fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
             "command": self.command,
@@ -83,6 +88,12 @@ pub fn claude_desktop_config_path(home: &Path) -> PathBuf {
 /// (`~/.cursor/mcp.json`).
 pub fn cursor_config_path(home: &Path) -> PathBuf {
     home.join(".cursor").join("mcp.json")
+}
+
+/// Antigravity's global MCP config path under `home`
+/// (`~/.gemini/config/mcp_config.json`).
+pub fn antigravity_config_path(home: &Path) -> PathBuf {
+    home.join(".gemini").join("config").join("mcp_config.json")
 }
 
 fn backup_path(path: &Path) -> PathBuf {
@@ -376,6 +387,16 @@ mod tests {
         assert_eq!(
             cursor_config_path(home),
             PathBuf::from("/Users/test/.cursor/mcp.json")
+        );
+        assert_eq!(
+            antigravity_config_path(home),
+            PathBuf::from("/Users/test/.gemini/config/mcp_config.json")
+        );
+        let entry = McpServerEntry::new("/bin/bu2-mcp-server", "/tmp/gateway.sqlite3")
+            .with_env("MOCK_DEVICE_BACKEND", "eventkit");
+        assert_eq!(
+            entry.env.get("MOCK_DEVICE_BACKEND").map(String::as_str),
+            Some("eventkit")
         );
     }
 }

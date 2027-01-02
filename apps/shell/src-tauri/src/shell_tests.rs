@@ -551,6 +551,7 @@ fn settings_working_dir_invoke_roundtrip() {
     std::env::set_var("MOCK_FILES_ROOT", &root);
     let app = tauri::test::mock_builder()
         .manage(GatewayLifecycle::default())
+        .manage(crate::spotlight::SpotlightShortcutState::default())
         .invoke_handler(tauri::generate_handler![
             settings_get,
             settings_save_working_dir,
@@ -672,6 +673,7 @@ fn settings_working_dir_symlink_escape_refused() {
     std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
     let app = tauri::test::mock_builder()
         .manage(GatewayLifecycle::default())
+        .manage(crate::spotlight::SpotlightShortcutState::default())
         .invoke_handler(tauri::generate_handler![settings_save_working_dir])
         .build(tauri::test::mock_context(tauri::test::noop_assets()))
         .unwrap();
@@ -927,4 +929,98 @@ fn r4_w1_war_room_invoke_roundtrip() {
     );
     server.join().unwrap();
     crate::gateway_endpoint::reset_base_url();
+}
+
+/// Spotlight shortcut settings round-trip: default Alt+Space, rebind persists
+/// without clobbering `default_working_dir`, rejects missing modifier or invalid
+/// accelerator, and resets back to default.
+#[test]
+fn spotlight_shortcut_settings_roundtrip() {
+    use crate::gateway_lifecycle::GatewayLifecycle;
+    use crate::settings_commands::*;
+    use serde_json::json;
+    let prev_data = std::env::var("BU2AGENT_APP_DATA_DIR").ok();
+    let prev_root = std::env::var("MOCK_FILES_ROOT").ok();
+    let base = std::env::temp_dir().join(format!("bu2agent-spotlight-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let root = base.join("files");
+    let data = base.join("data");
+    let projects = root.join("projects");
+    std::fs::create_dir_all(&projects).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::env::set_var("BU2AGENT_APP_DATA_DIR", &data);
+    std::env::set_var("MOCK_FILES_ROOT", &root);
+    let app = tauri::test::mock_builder()
+        .manage(GatewayLifecycle::default())
+        .manage(crate::spotlight::SpotlightShortcutState::default())
+        .invoke_handler(tauri::generate_handler![
+            settings_get,
+            settings_save_working_dir,
+            settings_save_spotlight_shortcut,
+            settings_reset_spotlight_shortcut
+        ])
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        .unwrap();
+    let webview =
+        tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+    let invoke = |cmd: &str, body: serde_json::Value| {
+        tauri::test::get_ipc_response(
+            &webview,
+            tauri::webview::InvokeRequest {
+                cmd: cmd.to_string(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: "tauri://localhost".parse().unwrap(),
+                body: tauri::ipc::InvokeBody::Json(body),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.to_string(),
+            },
+        )
+        .unwrap_or_else(|e| panic!("{cmd}: {e:?}"))
+        .deserialize::<serde_json::Value>()
+        .unwrap()
+    };
+    let invoke_err = |cmd: &str, body: serde_json::Value| {
+        tauri::test::get_ipc_response(
+            &webview,
+            tauri::webview::InvokeRequest {
+                cmd: cmd.to_string(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: "tauri://localhost".parse().unwrap(),
+                body: tauri::ipc::InvokeBody::Json(body),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.to_string(),
+            },
+        )
+        .unwrap_err()
+        .to_string()
+    };
+    assert_eq!(invoke("settings_get", json!({}))["spotlight_shortcut"], "Alt+Space");
+    invoke("settings_save_working_dir", json!({"path": projects.to_string_lossy()}));
+    let saved = invoke("settings_save_spotlight_shortcut", json!({"shortcut": "Cmd+Shift+Space"}));
+    assert_eq!(saved["spotlight_shortcut"], "Cmd+Shift+Space");
+    assert_eq!(saved["spotlight_registered"], true);
+    assert_eq!(saved["default_working_dir"], "projects");
+    // Re-saving working dir must not clobber spotlight_shortcut.
+    let after_dir = invoke("settings_save_working_dir", json!({"path": projects.to_string_lossy()}));
+    assert_eq!(after_dir["spotlight_shortcut"], "Cmd+Shift+Space");
+    let saved2 = invoke("settings_save_spotlight_shortcut", json!({"shortcut": "Option+Shift+K"}));
+    assert_eq!(saved2["spotlight_shortcut"], "Option+Shift+K");
+    assert!(invoke_err("settings_save_spotlight_shortcut", json!({"shortcut": "Space"})).contains("修饰键"));
+    assert!(invoke_err("settings_save_spotlight_shortcut", json!({"shortcut": "Cmd++"})).contains("无法解析"));
+    let reset = invoke("settings_reset_spotlight_shortcut", json!({}));
+    assert_eq!(reset["spotlight_shortcut"], "Alt+Space");
+    assert_eq!(reset["default_working_dir"], "projects");
+    match prev_data {
+        Some(v) => std::env::set_var("BU2AGENT_APP_DATA_DIR", v),
+        None => std::env::remove_var("BU2AGENT_APP_DATA_DIR"),
+    }
+    match prev_root {
+        Some(v) => std::env::set_var("MOCK_FILES_ROOT", v),
+        None => std::env::remove_var("MOCK_FILES_ROOT"),
+    }
+    let _ = std::fs::remove_dir_all(&base);
 }

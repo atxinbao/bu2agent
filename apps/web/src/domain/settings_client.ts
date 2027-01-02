@@ -13,6 +13,9 @@ export interface SettingsData {
   working_dir_valid: boolean;
   file_root: string;
   working_dir_editable: boolean;
+  spotlight_shortcut: string;
+  spotlight_registered: boolean;
+  spotlight_error: string | null;
 }
 
 export interface KeyStatus {
@@ -35,6 +38,14 @@ export class InvokeSettingsClient {
 
   async clearWorkingDir(): Promise<SettingsData> {
     return invoke<SettingsData>("settings_clear_working_dir");
+  }
+
+  async saveSpotlightShortcut(shortcut: string): Promise<SettingsData> {
+    return invoke<SettingsData>("settings_save_spotlight_shortcut", { shortcut });
+  }
+
+  async resetSpotlightShortcut(): Promise<SettingsData> {
+    return invoke<SettingsData>("settings_reset_spotlight_shortcut");
   }
 
   async keyStatus(): Promise<KeyStatus> {

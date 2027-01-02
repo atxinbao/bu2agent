@@ -12,11 +12,22 @@
 // box says so instead of failing silently.
 
 import { invoke } from "@tauri-apps/api/core";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 export function SpotlightView() {
   const [query, setQuery] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    const focusInput = () => {
+      inputRef.current?.focus();
+      inputRef.current?.select();
+    };
+    focusInput();
+    window.addEventListener("focus", focusInput);
+    return () => window.removeEventListener("focus", focusInput);
+  }, []);
 
   async function submit() {
     const text = query.trim();
@@ -25,6 +36,7 @@ export function SpotlightView() {
     }
     try {
       await invoke("spotlight_submit", { query: text });
+      setQuery("");
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -43,6 +55,7 @@ export function SpotlightView() {
   return (
     <div className="spotlight">
       <input
+        ref={inputRef}
         type="search"
         value={query}
         autoFocus

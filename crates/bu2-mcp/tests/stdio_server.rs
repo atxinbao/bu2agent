@@ -142,12 +142,12 @@ fn stdio_server_answers_real_search_and_exits_cleanly() {
     );
     driver.notify("notifications/initialized");
 
-    // tools/list: the six tools, each with an input schema.
+    // tools/list: the eleven tools, each with an input schema.
     let list_id = driver.request("tools/list", serde_json::json!({}));
     let list = driver.next_json();
     assert_eq!(list["id"], serde_json::json!(list_id));
     let tools = list["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 6, "search + entity x2 + memory x2 + 1 write pilot");
+    assert_eq!(tools.len(), 11, "5 reads + 6 approval-gated writes");
     let names: Vec<&str> = tools
         .iter()
         .map(|tool| tool["name"].as_str().expect("tool name"))
@@ -159,6 +159,11 @@ fn stdio_server_answers_real_search_and_exits_cleanly() {
         "memory_list",
         "memory_read",
         "reminders_set_completed",
+        "reminders_create",
+        "calendar_create",
+        "memory_save",
+        "memory_deactivate",
+        "commitments_confirm",
     ] {
         assert!(names.contains(&name), "missing tool {name}: {names:?}");
     }
