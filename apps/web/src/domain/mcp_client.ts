@@ -18,7 +18,7 @@
 export interface McpSummary {
   reads24h: number;
   writes24h: number;
-  lastWriteStatus: "completed" | "failed" | "pending" | null;
+  lastWriteStatus: "completed" | "failed" | "rejected" | "pending" | null;
   lastWriteAt: number | null;
 }
 
@@ -30,7 +30,7 @@ export interface McpGateway {
 interface ServerMcpSummary {
   reads_24h: number;
   writes_24h: number;
-  last_write_status: "completed" | "failed" | "pending" | null;
+  last_write_status: "completed" | "failed" | "rejected" | "pending" | null;
   last_write_at: number | null;
 }
 

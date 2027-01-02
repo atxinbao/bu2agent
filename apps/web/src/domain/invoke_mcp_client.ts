@@ -10,7 +10,7 @@ import type { McpGateway, McpSummary } from "./mcp_client";
 interface ServerMcpSummary {
   reads_24h: number;
   writes_24h: number;
-  last_write_status: "completed" | "failed" | "pending" | null;
+  last_write_status: "completed" | "failed" | "rejected" | "pending" | null;
   last_write_at: number | null;
 }
 

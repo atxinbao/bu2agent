@@ -21,6 +21,8 @@ function lastWriteLabel(status: McpSummary["lastWriteStatus"]): string {
       return "已完成";
     case "failed":
       return "失败";
+    case "rejected":
+      return "已拒绝";
     case "pending":
       return "进行中";
     default:

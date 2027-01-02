@@ -511,13 +511,13 @@ pub(crate) async fn mcp_summary(State(state): State<AppState>) -> Response {
         Ok(n) => n,
         Err(_) => return sqlite_error_response(),
     };
-    let last: Option<(String, i64)> = match conn
+    let last: Option<(String, String, i64)> = match conn
         .query_row(
-            "SELECT event_type, created_ms FROM events
+            "SELECT event_type, payload_json, created_ms FROM events
              WHERE event_type LIKE 'mcp.write.%'
              ORDER BY created_ms DESC, id DESC LIMIT 1",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
     {
@@ -525,12 +525,47 @@ pub(crate) async fn mcp_summary(State(state): State<AppState>) -> Response {
         Err(_) => return sqlite_error_response(),
     };
     let (last_write_status, last_write_at): (Option<String>, Option<i64>) = match last {
-        Some((event_type, created_ms)) => (
-            event_type
+        Some((event_type, payload_json, created_ms)) => {
+            let mut status = event_type
                 .strip_prefix("mcp.write.")
-                .map(str::to_string),
-            Some(created_ms),
-        ),
+                .map(str::to_string);
+            let mut at = created_ms;
+            let payload = serde_json::from_str::<serde_json::Value>(&payload_json).ok();
+            if status.as_deref() == Some("failed")
+                && payload
+                    .as_ref()
+                    .and_then(|v| v.get("status"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some("rejected")
+            {
+                status = Some("rejected".to_string());
+            } else if status.as_deref() == Some("pending") {
+                if let Some(aid) = payload
+                    .as_ref()
+                    .and_then(|v| v.get("approval_id"))
+                    .and_then(serde_json::Value::as_str)
+                {
+                    let app_row: Option<(String, Option<i64>)> = match conn
+                        .query_row(
+                            "SELECT status, updated_at_ms FROM approvals WHERE approval_id = ?1",
+                            params![aid],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .optional()
+                    {
+                        Ok(row) => row,
+                        Err(_) => return sqlite_error_response(),
+                    };
+                    if let Some((app_status, updated_at_ms)) = app_row {
+                        if app_status == "rejected" {
+                            status = Some("rejected".to_string());
+                            at = updated_at_ms.unwrap_or(created_ms).max(created_ms);
+                        }
+                    }
+                }
+            }
+            (status, Some(at))
+        }
         None => (None, None),
     };
     Json(serde_json::json!({

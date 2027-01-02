@@ -762,3 +762,73 @@ async fn r4_mcp_summary_counts_events() {
     assert_eq!(summary["last_write_status"], "failed", "{summary}");
     assert_eq!(summary["last_write_at"], now + 5_000, "{summary}");
 }
+
+#[tokio::test]
+async fn r4_mcp_summary_reflects_rejected_approval() {
+    let h = Harness::serve().await;
+    let now = sqlite_store::now_ms() as i64;
+    let mut conn = h.db();
+    sqlite_store::upsert_approval(
+        &mut conn,
+        &mock_gateway::approval_store::ApprovalFileRecord {
+            tool_call_id: "approval-mcp-rej-1".to_string(),
+            tool: "memory.save".to_string(),
+            status: "pending".to_string(),
+            binding: None,
+            consumed: false,
+            operation_digest: Some("d1".to_string()),
+            action_binding: None,
+            effect_binding: None,
+            message: Some("memory.save layer=user chars=10".to_string()),
+            command: None,
+            consumed_by_worker_session_id: None,
+            version: None,
+            supersedes_version: None,
+        },
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO events (aggregate_kind, aggregate_id, seq, event_type, payload_json, created_ms, origin_device_id, schema_version) \
+         VALUES ('mcp', 'write-rej-1', 1, 'mcp.write.pending', ?1, ?2, 'test-device', 1)",
+        rusqlite::params![
+            r#"{"approval_id":"approval-mcp-rej-1","status":"pending","tool":"memory_save"}"#,
+            now
+        ],
+    )
+    .unwrap();
+
+    let (status, summary) = h.get_json("/api/mcp/summary").await;
+    assert_eq!(status, StatusCode::OK, "{summary}");
+    assert_eq!(summary["last_write_status"], "pending", "{summary}");
+
+    let (status, decided) = h
+        .post_json(
+            "/approval/decide",
+            json!({"tool_call_id": "approval-mcp-rej-1", "status": "rejected"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{decided}");
+
+    let (status, summary) = h.get_json("/api/mcp/summary").await;
+    assert_eq!(status, StatusCode::OK, "{summary}");
+    assert_eq!(summary["last_write_status"], "rejected", "{summary}");
+    assert!(
+        summary["last_write_at"].as_i64().unwrap() >= now,
+        "{summary}"
+    );
+
+    // A newer mcp.write.failed event with status="rejected" also maps to "rejected".
+    conn.execute(
+        "INSERT INTO events (aggregate_kind, aggregate_id, seq, event_type, payload_json, created_ms, origin_device_id, schema_version) \
+         VALUES ('mcp', 'write-rej-2', 2, 'mcp.write.failed', ?1, ?2, 'test-device', 1)",
+        rusqlite::params![
+            r#"{"approval_id":"approval-mcp-rej-1","status":"rejected","error_code":"ERR_APPROVAL_REJECTED"}"#,
+            now + 5_000
+        ],
+    )
+    .unwrap();
+    let (status, summary) = h.get_json("/api/mcp/summary").await;
+    assert_eq!(status, StatusCode::OK, "{summary}");
+    assert_eq!(summary["last_write_status"], "rejected", "{summary}");
+    assert_eq!(summary["last_write_at"], now + 5_000, "{summary}");
+}
